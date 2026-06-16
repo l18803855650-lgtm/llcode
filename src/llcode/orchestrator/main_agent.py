@@ -38,119 +38,130 @@ from ..agents import (
     AgentRunResult,
 )
 from .dag import SubTask, TaskStatus, execute_plan
+from .planner import PlanRefinement, refine_plan, suggest_fallback_agent, validate_plan_rules
 
 console = Console()
 logger = logging.getLogger(__name__)
 
 
-# ---------- 给 LLM 用的工具定义 (function calling) ----------
-TOOLS: list[dict[str, Any]] = [
-    {
-        "type": "function",
-        "function": {
-            "name": "reply",
-            "description": "直接回复用户。用于闲聊、问答、或任务完成后给用户总结。",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "text": {"type": "string", "description": "要回复给用户的完整内容"},
+def _build_tools(agent_names: list[str]) -> list[dict[str, Any]]:
+    """根据可用 agent 动态构建 TOOLS 列表。"""
+    agent_enum = agent_names or ["codex", "claude", "zcode", "antigravity"]
+    agent_desc = " / ".join(agent_enum)
+
+    tools: list[dict[str, Any]] = [
+        {
+            "type": "function",
+            "function": {
+                "name": "reply",
+                "description": "直接回复用户。用于闲聊、问答、或任务完成后给用户总结。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "text": {"type": "string", "description": "要回复给用户的完整内容"},
+                    },
+                    "required": ["text"],
                 },
-                "required": ["text"],
             },
         },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "dispatch",
-            "description": "把一个任务派给某个子 agent 执行。一次只派一个 agent 一个任务。",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "agent": {
-                        "type": "string",
-                        "description": "目标子 agent 名: codex / claude / zcode / antigravity",
-                        "enum": ["codex", "claude", "zcode", "antigravity"],
-                    },
-                    "task": {
-                        "type": "string",
-                        "description": "给子 agent 的清晰、自包含的任务描述(不是给用户的,是给干活 agent 的)",
-                    },
-                    "reason": {
-                        "type": "string",
-                        "description": "为什么选这个 agent (一句话, 给用户看)",
-                    },
-                },
-                "required": ["agent", "task", "reason"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "plan_tasks",
-            "description": "把复合任务拆成多个子任务, 每个子任务指定 agent 和依赖关系。",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "tasks": {
-                        "type": "array",
-                        "description": "子任务列表",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "id": {"type": "string", "description": "唯一 id (如 t1, t2)"},
-                                "name": {"type": "string", "description": "任务名称"},
-                                "description": {"type": "string", "description": "给子 agent 的清晰任务描述"},
-                                "agent": {"type": "string", "description": "子 agent 名"},
-                                "depends_on": {"type": "array", "items": {"type": "string"}, "description": "前置任务 id"},
-                                "max_retries": {"type": "integer", "description": "最大重试次数(含首次, 1=不重试, 默认1)", "default": 1},
-                                "fallback_agent": {"type": "string", "description": "重试全部失败后换这个 agent (空=不换)", "default": ""},
-                            },
-                            "required": ["id", "name", "description", "agent", "depends_on"],
+        {
+            "type": "function",
+            "function": {
+                "name": "dispatch",
+                "description": "把一个任务派给某个子 agent 执行。一次只派一个 agent 一个任务。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "agent": {
+                            "type": "string",
+                            "description": f"目标子 agent 名: {agent_desc}",
+                            "enum": agent_enum,
+                        },
+                        "task": {
+                            "type": "string",
+                            "description": "给子 agent 的清晰、自包含的任务描述(不是给用户的,是给干活 agent 的)",
+                        },
+                        "reason": {
+                            "type": "string",
+                            "description": "为什么选这个 agent (一句话, 给用户看)",
                         },
                     },
-                    "reasoning": {
-                        "type": "string",
-                        "description": "为什么这样分工(给用户看)",
+                    "required": ["agent", "task", "reason"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "plan_tasks",
+                "description": "把复合任务拆成多个子任务, 每个子任务指定 agent 和依赖关系。系统会自动优化计划(agent匹配度/依赖/粒度)再执行。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "tasks": {
+                            "type": "array",
+                            "description": "子任务列表",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "id": {"type": "string", "description": "唯一 id (如 t1, t2)"},
+                                    "name": {"type": "string", "description": "任务名称"},
+                                    "description": {"type": "string", "description": "给子 agent 的清晰任务描述"},
+                                    "agent": {"type": "string", "description": f"子 agent 名: {agent_desc}", "enum": agent_enum},
+                                    "depends_on": {"type": "array", "items": {"type": "string"}, "description": "前置任务 id"},
+                                    "max_retries": {"type": "integer", "description": "最大重试次数(含首次, 1=不重试, 默认1)", "default": 1},
+                                    "fallback_agent": {"type": "string", "description": "重试全部失败后换这个 agent (空=不换, 系统也会自动建议)", "default": ""},
+                                },
+                                "required": ["id", "name", "description", "agent", "depends_on"],
+                            },
+                        },
+                        "reasoning": {
+                            "type": "string",
+                            "description": "为什么这样分工(给用户看)",
+                        },
                     },
+                    "required": ["tasks", "reasoning"],
                 },
-                "required": ["tasks", "reasoning"],
             },
         },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "remember",
-            "description": "把一条稳定的事实或偏好写进长期记忆。",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "subject": {"type": "string", "description": "主体, 如 user / 项目名"},
-                    "relation": {"type": "string", "description": "关系, 如 偏好/技术栈/环境"},
-                    "obj": {"type": "string", "description": "客体/值"},
+        {
+            "type": "function",
+            "function": {
+                "name": "remember",
+                "description": "把一条稳定的事实或偏好写进长期记忆。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "subject": {"type": "string", "description": "主体, 如 user / 项目名"},
+                        "relation": {"type": "string", "description": "关系, 如 偏好/技术栈/环境"},
+                        "obj": {"type": "string", "description": "客体/值"},
+                    },
+                    "required": ["subject", "relation", "obj"],
                 },
-                "required": ["subject", "relation", "obj"],
             },
         },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "set_project",
-            "description": "切换或新建当前正在做的项目(更新工作记忆)。",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "name": {"type": "string", "description": "项目名"},
-                    "brief": {"type": "string", "description": "一句话项目简介"},
+        {
+            "type": "function",
+            "function": {
+                "name": "set_project",
+                "description": "切换或新建当前正在做的项目(更新工作记忆)。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string", "description": "项目名"},
+                        "brief": {"type": "string", "description": "一句话项目简介"},
+                    },
+                    "required": ["name", "brief"],
                 },
-                "required": ["name", "brief"],
             },
         },
-    },
-]
+    ]
+    return tools
+
+
+# ── 默认 TOOLS (向后兼容) ─────────────────────────────────────
+# 实际使用时应该用 MainAgent.tools (动态根据可用 agent 生成)
+TOOLS = _build_tools(["codex", "claude", "zcode", "antigravity"])
 
 
 SYSTEM_PROMPT_TEMPLATE = """你是 LLCode 的主 Agent — 一个调度员 + 记账员。
@@ -206,8 +217,11 @@ class MainAgent:
         self.detected = detected
         self.profiles = available_profiles(detected)
         self.mode = config.orchestrator.default_mode  # auto / manual
+        # 动态构建 tools (agent 枚举跟随可用画像)
+        self.tools = _build_tools(list(self.profiles.keys()))
         # 简短对话历史 (本轮会话; 长期记忆走 MemoryStore)
         self.history: list[dict[str, Any]] = []
+        self._last_user_message: str = ""  # 最近一条用户消息 (供 refine_plan 用)
         self.backend = self._select_backend()
         self.client: OpenAI | None = None
         self.model: str = ""
@@ -270,7 +284,7 @@ class MainAgent:
             # 兜底: 简单截断保留最近消息
             self.history = self.history[-(max_messages * 2):]
 
-    def _system_prompt(self) -> str:
+    def _system_prompt(self, user_message: str = "") -> str:
         prof_lines = []
         for name, p in self.profiles.items():
             prof_lines.append(
@@ -281,21 +295,40 @@ class MainAgent:
             )
         profiles_text = "\n".join(prof_lines) if prof_lines else "(暂无可用子 agent)"
 
-        # 记忆召回: 注入工作记忆(L1) + 已知事实(L3 摘要)
+        # 记忆召回: 注入工作记忆(L1) + 已知事实(L3 摘要) + 情景记忆(L2 近期事件)
         facts = self.memory._load_all_facts()[:15]  # noqa: SLF001
         facts_text = "\n".join(f"- {f.subject} {f.relation} {f.obj}" for f in facts) or "(暂无)"
+
+        # L2 情景召回: 看用户消息相关的历史执行 (哪些 agent 成功/失败过)
+        episodic_text = ""
+        if user_message:
+            recall = self.memory.recall(
+                query=user_message,
+                project=self.memory.core.current_project,
+                top_k=5,
+            )
+            if recall.get("events"):
+                ep_lines = []
+                for e in recall["events"][-5:]:  # 最近 5 条相关事件
+                    status = "✅" if e.success else "❌"
+                    ep_lines.append(f"  - [{e.timestamp[:10]}] {status} {e.action} (agents: {','.join(e.agents)})")
+                episodic_text = "近期相关执行:\n" + "\n".join(ep_lines)
+
         memory_text = f"{self.memory.render_core_for_prompt()}\n已知事实:\n{facts_text}"
+        if episodic_text:
+            memory_text += f"\n{episodic_text}"
 
         return SYSTEM_PROMPT_TEMPLATE.format(profiles=profiles_text, memory=memory_text)
 
     def chat(self, user_message: str, on_chunk=None) -> TurnResult:
         """处理用户一条消息, 返回这轮的结果。"""
+        self._last_user_message = user_message
         result = TurnResult()
         result.backend = self.backend
         if self.backend == "codex":
             return self._chat_with_local_main_agent(user_message, result, on_chunk)
 
-        messages = [{"role": "system", "content": self._system_prompt()}]
+        messages = [{"role": "system", "content": self._system_prompt(user_message)}]
         # 压缩后的历史可能包含 system 角色的摘要消息, 需要合并到对话中
         for msg in self.history:
             if msg.get("role") == "system":
@@ -313,7 +346,7 @@ class MainAgent:
                 resp = self.client.chat.completions.create(
                     model=self.model,
                     messages=messages,
-                    tools=TOOLS,
+                    tools=self.tools,
                     tool_choice="auto",
                     temperature=0.3,
                 )
@@ -464,13 +497,63 @@ class MainAgent:
         return "未知工具"
 
     def _handle_plan_tasks(self, args: dict, result: TurnResult, on_chunk=None) -> str:
-        """处理 plan_tasks: 拆计划 -> (手动确认) -> DAG 执行。"""
+        """处理 plan_tasks: 拆计划 -> [自动优化] -> (手动确认) -> DAG 执行。"""
         raw_tasks = args.get("tasks", [])
         reasoning = args.get("reasoning", "")
 
+        # 保存原始用户请求 (从 result 或上下文获取)
+        user_request = self._last_user_message or reasoning
+
+        # ── 两阶段规划: Draft → Refine ──
+        refined_tasks = raw_tasks
+        refinement_info = ""
+        planning_mode = self.config.orchestrator.planning_mode
+        if planning_mode == "refine" and self.backend == "llm" and self.client and raw_tasks:
+            console.print("[dim cyan]正在优化任务计划...[/dim cyan]")
+            try:
+                # 构造记忆上下文给 refine
+                mem_context = self.memory.render_recall_for_prompt(
+                    user_request,
+                    self.memory.core.current_project,
+                    top_k=5,
+                )
+                refinement = refine_plan(
+                    draft_tasks=raw_tasks,
+                    user_request=user_request,
+                    profiles=self.profiles,
+                    memory_context=mem_context,
+                    client=self.client,
+                    model=self.model,
+                )
+
+                if refinement.was_refined and refinement.refined_tasks:
+                    refined_tasks = refinement.refined_tasks
+                    refinement_info = "\n".join(f"  - {c}" for c in refinement.changes) if refinement.changes else "  - (结构已优化)"
+                    console.print(Panel(
+                        f"[green]计划已优化:[/green]\n{refinement_info}",
+                        title="[bold]计划优化[/]",
+                        border_style="green",
+                    ))
+                elif refinement.error:
+                    logger.warning(f"计划优化失败: {refinement.error}")
+                    # 降级: 用规则检查
+                    issues = validate_plan_rules(raw_tasks, self.profiles)
+                    if issues:
+                        refinement_info = "\n".join(f"  - {i}" for i in issues)
+                        console.print(f"[yellow]规则检查发现 {len(issues)} 个问题:[/yellow]\n{refinement_info}")
+            except Exception as e:
+                logger.warning(f"计划优化异常: {e}")
+
         # 转成 SubTask
         tasks: list[SubTask] = []
-        for t in raw_tasks:
+        for t in refined_tasks:
+            # 自动补 fallback_agent (如果没设且 agent 有同类备选)
+            fallback = t.get("fallback_agent", "")
+            if not fallback and t.get("agent"):
+                suggested = suggest_fallback_agent(t["agent"], self.profiles)
+                if suggested:
+                    fallback = suggested
+
             tasks.append(SubTask(
                 id=t["id"],
                 name=t["name"],
@@ -478,7 +561,7 @@ class MainAgent:
                 agent=t["agent"],
                 depends_on=t.get("depends_on", []),
                 max_retries=t.get("max_retries", 1),
-                fallback_agent=t.get("fallback_agent", ""),
+                fallback_agent=fallback,
             ))
 
         # 过滤掉不可用的 agent

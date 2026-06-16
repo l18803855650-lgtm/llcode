@@ -79,6 +79,8 @@ class OrchestratorConfig:
     main_local_agent: str = "codex"
     # v0.3: 指定用哪个提供商 (空=第一个有真实key的)
     main_provider: str = ""  # e.g. "deepseek", "openai", "zhipu"
+    # v0.4: 任务拆解优化模式 (refine=两阶段优化, raw=不优化直接执行)
+    planning_mode: str = "refine"  # refine | raw
 
 
 # ── 运行时配置 ────────────────────────────────────────────
@@ -254,6 +256,7 @@ def load_config(explicit_path: str | None = None) -> Config:
         main_backend=orch.get("main_backend", cfg.orchestrator.main_backend),
         main_local_agent=orch.get("main_local_agent", cfg.orchestrator.main_local_agent),
         main_provider=orch.get("main_provider", cfg.orchestrator.main_provider),
+        planning_mode=orch.get("planning_mode", cfg.orchestrator.planning_mode),
     )
 
     # ── 运行时 ──
