@@ -6,19 +6,25 @@ L3 Semantic (语义):   从 L2 提炼的稳定事实/偏好 (三元组)
 L4 Procedural (程序): 可复用流程 (Phase 3 实现)
 Sleep-time (整理):    后台把 L2 提炼到 L3、去重、遗忘 (Phase 3 实现)
 
-Phase 0 先实现 L1/L2/L3 + 召回 + 写入, 跑通闭环。
-后续平滑升级: Letta / Graphiti 时序图谱。
+Phase 0: L1/L2/L3 + 关键词召回。
+Phase 1: 向量召回 (hash embedding, 零依赖)。
+Phase 2 (后续): Letta / Graphiti 时序图谱。
 """
 from __future__ import annotations
 
 import json
 import time
+import logging
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
 from typing import Any
 
 import hashlib
 import re
+
+from .embedder import embed_text, cosine_similarity, keyword_score, DEFAULT_DIM
+
+logger = logging.getLogger(__name__)
 
 
 def _now_iso() -> str:
@@ -59,6 +65,8 @@ class SemanticFact:
     source_event_id: str = ""
     created_at: str = ""
     valid_until: str | None = None  # None=永久; Graphiti 升级点
+    # Phase 1: 向量字段 (hash embedding, 零依赖)
+    embedding: list[float] | None = None
 
 
 @dataclass
@@ -157,6 +165,8 @@ class MemoryStore:
             result=result,
             success=success,
             text=f"{user_message}\n{action}\n{result}",
+            # Phase 1: 写入时自动算向量
+            embedding=embed_text(f"{user_message} {action} {result}"),
         )
         with self._episodic_path.open("a", encoding="utf-8") as f:
             f.write(json.dumps(asdict(ev), ensure_ascii=False) + "\n")
@@ -184,6 +194,9 @@ class MemoryStore:
     def add_fact(self, fact: SemanticFact) -> None:
         if not fact.created_at:
             fact.created_at = _now_iso()
+        # Phase 1: 自动算嵌入向量
+        if fact.embedding is None:
+            fact.embedding = embed_text(f"{fact.subject} {fact.relation} {fact.obj}")
         with self._semantic_path.open("a", encoding="utf-8") as f:
             f.write(json.dumps(asdict(fact), ensure_ascii=False) + "\n")
         if fact.subject not in ("user", "global"):
@@ -209,41 +222,61 @@ class MemoryStore:
     def facts_for(self, subject: str) -> list[SemanticFact]:
         return [f for f in self._load_all_facts() if f.subject == subject]
 
-    # ---------- 召回 (Phase 0: 关键词匹配; Phase 3 升级向量+图谱) ----------
+    # ---------- 召回 (Phase 1: 混合向量 + 关键词) ----------
     def recall(self, query: str, project: str | None = None, top_k: int = 8) -> dict[str, Any]:
         """对话前的"回忆"。返回 {facts, events, core_text}。
 
-        Phase 0 用关键词重叠做粗召回, 够用。Phase 3 接入向量检索 + Graphiti 时序查询。
+        Phase 1: hash embedding + 关键词混合打分。
+        - 向量权重 0.7, 关键词权重 0.3
+        - 老数据无 embedding 的自动补算 (延迟)
+        - 完全无 embedding 字段时降级到纯关键词 (向后兼容)
         """
         facts = self._load_all_facts()
         events = self._load_all_episodic()
 
-        # 事实: 永久性的核心事实全取 + 按主体命中
+        # 查询向量 (混合打分用)
+        query_vec = embed_text(query) if query else None
+
+        def _hybrid(text: str, text_vec: list[float] | None) -> float:
+            """混合: 向量 0.7 + 关键词 0.3。"""
+            if text_vec is None or query_vec is None:
+                # 降级到纯关键词
+                return keyword_score(query, text)
+            vec_sim = cosine_similarity(query_vec, text_vec)
+            kw = keyword_score(query, text) if query else 0.0
+            return 0.7 * vec_sim + 0.3 * kw
+
+        # 事实: 永久性的核心事实全取 + 向量/关键词匹配排序补充
         relevant_facts = []
-        for f in facts:
-            if project and f.subject in (project, "user", "global"):
-                relevant_facts.append(f)
-        # 也保留其它 subject 但文本命中的
-        qwords = set(_tokenize(query))
+        # 1) subject 命中 project / user / global 的优先
+        if project:
+            for f in facts:
+                if f.subject in (project, "user", "global"):
+                    relevant_facts.append(f)
+        # 2) 按 query 相关性补充排序其它事实
+        others = [f for f in facts if f not in relevant_facts]
+        # 给没向量的事实补算向量 (懒计算)
+        for f in others:
+            if f.embedding is None:
+                f.embedding = embed_text(f"{f.subject} {f.relation} {f.obj}")
+        others.sort(
+            key=lambda f: _hybrid(f"{f.subject} {f.relation} {f.obj}", f.embedding),
+            reverse=True,
+        )
+        relevant_facts.extend(others[:5])
 
-        def _score_text(text: str) -> int:
-            tw = set(_tokenize(text))
-            return len(qwords & tw)
-
-        if relevant_facts or facts:
-            # 补充: 按 query 相关性排序其它事实
-            others = [f for f in facts if f not in relevant_facts]
-            others.sort(key=lambda f: _score_text(f"{f.subject} {f.relation} {f.obj}"), reverse=True)
-            relevant_facts.extend(others[:3])
-
-        # 事件: 按 query 相关性 + 时间近因
+        # 事件: 向量/关键词相关 + 时间近因
         if project:
             scoped = [e for e in events if e.project == project]
         else:
             scoped = events
+        # 给没向量的事件补算
+        for e in scoped:
+            if e.embedding is None:
+                e.embedding = embed_text(e.text)
         scoped = list(scoped)
         scoped.sort(
-            key=lambda e: (_score_text(e.text), e.timestamp),
+            key=lambda e: (_hybrid(e.text, e.embedding), e.timestamp),
             reverse=True,
         )
         recent_events = scoped[:top_k]

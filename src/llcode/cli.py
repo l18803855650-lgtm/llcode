@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from dataclasses import asdict
 from pathlib import Path
 
 from rich.console import Console
@@ -168,6 +169,44 @@ def cmd_memory_recall(args: argparse.Namespace) -> int:
     cfg = load_config(args.config)
     memory = init_memory(cfg, args.project)
     console.print(memory.render_recall_for_prompt(args.query, args.project or memory.core.current_project, cfg.memory.recall_top_k))
+    return 0
+
+
+def cmd_memory_reindex(args: argparse.Namespace) -> int:
+    """给老记忆 (无 embedding 字段) 补算向量, 升级到 Phase 1 向量检索。"""
+    from .memory.embedder import embed_text
+
+    cfg = load_config(args.config)
+    memory = init_memory(cfg, None)
+
+    # episodic
+    events = memory._load_all_episodic()  # noqa: SLF001
+    ep_total = len(events)
+    ep_updated = 0
+    if events:
+        with memory._episodic_path.open("w", encoding="utf-8") as f:  # noqa: SLF001
+            for e in events:
+                if e.embedding is None:
+                    e.embedding = embed_text(e.text)
+                    ep_updated += 1
+                f.write(json.dumps(asdict(e), ensure_ascii=False) + "\n")
+
+    # semantic
+    facts = memory._load_all_facts()  # noqa: SLF001
+    sf_total = len(facts)
+    sf_updated = 0
+    if facts:
+        with memory._semantic_path.open("w", encoding="utf-8") as f:  # noqa: SLF001
+            for fac in facts:
+                if fac.embedding is None:
+                    fac.embedding = embed_text(f"{fac.subject} {fac.relation} {fac.obj}")
+                    sf_updated += 1
+                f.write(json.dumps(asdict(fac), ensure_ascii=False) + "\n")
+
+    from dataclasses import asdict as _asdict  # noqa: F401 (legacy alias)
+    console.print(f"[green]✓ 记忆索引完成[/green]")
+    console.print(f"  情景事件: {ep_updated}/{ep_total} 条补了向量")
+    console.print(f"  语义事实: {sf_updated}/{sf_total} 条补了向量")
     return 0
 
 
@@ -619,6 +658,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_recall.add_argument("query", help="关键词")
     p_recall.add_argument("--project", default="global", help="项目名")
     p_recall.set_defaults(func=cmd_memory_recall)
+    p_reindex = memory_sub.add_parser("reindex", help="给老记忆补向量 (升级到 Phase 1 向量检索)")
+    p_reindex.set_defaults(func=cmd_memory_reindex)
 
     # ── chat ──
     p_chat = sub.add_parser("chat", help="进入主 Agent 对话")
