@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 import hashlib
+import re
 
 
 def _now_iso() -> str:
@@ -90,6 +91,7 @@ class MemoryStore:
         self._episodic_path = self.root / "episodic.jsonl"
         self._semantic_path = self.root / "semantic.jsonl"
         self._core = self._load_core()
+        self.ensure_project_archive(self._core.current_project, self._core.project_brief)
 
     # ---------- L1 Core ----------
     def _load_core(self) -> CoreMemory:
@@ -111,6 +113,7 @@ class MemoryStore:
             json.dumps(asdict(self._core), ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
+        self.ensure_project_archive(self._core.current_project, self._core.project_brief)
 
     @property
     def core(self) -> CoreMemory:
@@ -157,6 +160,9 @@ class MemoryStore:
         )
         with self._episodic_path.open("a", encoding="utf-8") as f:
             f.write(json.dumps(asdict(ev), ensure_ascii=False) + "\n")
+        project_path = self.ensure_project_archive(project)
+        with (project_path / "episodic.jsonl").open("a", encoding="utf-8") as f:
+            f.write(json.dumps(asdict(ev), ensure_ascii=False) + "\n")
         return ev
 
     def _load_all_episodic(self) -> list[EpisodicEvent]:
@@ -180,6 +186,10 @@ class MemoryStore:
             fact.created_at = _now_iso()
         with self._semantic_path.open("a", encoding="utf-8") as f:
             f.write(json.dumps(asdict(fact), ensure_ascii=False) + "\n")
+        if fact.subject not in ("user", "global"):
+            project_path = self.ensure_project_archive(fact.subject)
+            with (project_path / "semantic.jsonl").open("a", encoding="utf-8") as f:
+                f.write(json.dumps(asdict(fact), ensure_ascii=False) + "\n")
 
     def _load_all_facts(self) -> list[SemanticFact]:
         if not self._semantic_path.exists():
@@ -256,8 +266,40 @@ class MemoryStore:
         if r["events"]:
             lines.append("相关历史:")
             for e in r["events"][-5:]:
-                lines.append(f"  - [{e.timestamp[:10]}] {e.action} → {e.result}")
+                lines.append(f"  - [{e.timestamp[:10]}] {e.action} -> {e.result}")
         return "\n".join(lines) if len(lines) > 1 else "【记忆召回】(暂无相关记忆)"
+
+    # ---------- Project archive bag ----------
+    def project_archive_path(self, project: str) -> Path:
+        return self.root / "projects" / _safe_project_name(project)
+
+    def ensure_project_archive(self, project: str, brief: str = "") -> Path:
+        """Ensure PROFILE/decisions/event files exist for a project."""
+        project = project or "global"
+        p = self.project_archive_path(project)
+        p.mkdir(parents=True, exist_ok=True)
+        profile = p / "PROFILE.md"
+        if not profile.exists():
+            profile.write_text(
+                f"# {project}\n\n"
+                f"- Created: {_now_iso()}\n"
+                f"- Brief: {brief or '(empty)'}\n"
+                f"- Status: active\n",
+                encoding="utf-8",
+            )
+        decisions = p / "decisions.md"
+        if not decisions.exists():
+            decisions.write_text(f"# {project} decisions\n\n", encoding="utf-8")
+        for name in ("episodic.jsonl", "semantic.jsonl"):
+            path = p / name
+            if not path.exists():
+                path.write_text("", encoding="utf-8")
+        return p
+
+    def add_decision(self, project: str, title: str, body: str) -> None:
+        p = self.ensure_project_archive(project)
+        with (p / "decisions.md").open("a", encoding="utf-8") as f:
+            f.write(f"\n## {_now_iso()} - {title}\n\n{body.strip()}\n")
 
 
 def _tokenize(text: str) -> list[str]:
@@ -266,3 +308,8 @@ def _tokenize(text: str) -> list[str]:
 
     toks = re.findall(r"[A-Za-z_][A-Za-z0-9_]+|[\u4e00-\u9fff]+", text.lower())
     return [t for t in toks if len(t) > 1]
+
+
+def _safe_project_name(name: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9_.\-\u4e00-\u9fff]+", "-", name.strip())
+    return cleaned.strip("-") or "global"

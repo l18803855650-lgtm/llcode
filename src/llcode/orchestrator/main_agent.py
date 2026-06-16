@@ -1,6 +1,6 @@
 """主 Agent — 薄调度层。对应 PLAN §4 / §7。
 
-它本身尽量无状态: 每次对话先召回记忆 → 理解意图 → 决策(自答/派子agent) → 收口 → 写记忆。
+它本身尽量无状态: 每次对话先召回记忆 -> 理解意图 -> 决策(自答/派子agent) -> 收口 -> 写记忆。
 
 决策通过 LLM 的 tool/function calling 实现:
 - reply(text):       直接回复你 (闲聊/问答/无需动手)
@@ -25,12 +25,13 @@ from rich.panel import Panel
 from rich.prompt import Prompt
 from rich.table import Table
 
-from ..config import Config
+from ..config import Config, is_real_llm_api_key
 from ..memory import MemoryStore, SemanticFact
 from ..agents import (
     AgentInfo,
     AgentProfile,
-    run_agent,
+    adapter_for,
+    run_adapter,
     available_profiles,
     AgentRunResult,
 )
@@ -157,22 +158,22 @@ SYSTEM_PROMPT_TEMPLATE = """你是 LLCode 的主 Agent — 一个调度员 + 记
 {profiles}
 
 ## 调度员硬规则(必须遵守)
-1. 不碰代码的纯讨论/问答 → 你自己用 reply 回答, 不要派 codex。
-2. 需求模糊时 → 先派 claude 或 zcode 出方案, 再派 codex 实现。绝不让 codex 在模糊需求上自由发挥。
+1. 不碰代码的纯讨论/问答 -> 你自己用 reply 回答, 不要派 codex。
+2. 需求模糊时 -> 先派 claude 或 zcode 出方案, 再派 codex 实现。绝不让 codex 在模糊需求上自由发挥。
 3. 一个子任务只派一个 agent。
 4. 派活时必须给出 reason (为什么选它), 让用户能纠正。
 5. 子 agent 的 needs_explicit_prompt=true 时, 你给的 task 必须清晰、自包含。
 6. 失败可以再试(换更明确的 task)或换 agent; 实在不行就如实告诉用户。
-7. 用户表达的偏好、项目关键决策、重要事实 → 用 remember 记下来。
-8. 复合任务(多步) → 用 plan_tasks 拆成子任务列表, 不要一次只派一个。
+7. 用户表达的偏好、项目关键决策、重要事实 -> 用 remember 记下来。
+8. 复合任务(多步) -> 用 plan_tasks 拆成子任务列表, 不要一次只派一个。
 
 ## 当前记忆背景
 {memory}
 
 ## 工作方式
 - 收到用户消息后, 先想清楚: 这是要我(reply)还是要派活(dispatch/plan_tasks)?
-- 单任务 → dispatch 直接派
-- 复合任务(多步) → plan_tasks 拆计划, 系统会按 DAG 并行/串行执行
+- 单任务 -> dispatch 直接派
+- 复合任务(多步) -> plan_tasks 拆计划, 系统会按 DAG 并行/串行执行
 - 派活后, 把子 agent 的产出用 reply 总结成用户能懂的话。
 - 同一条消息里你可以调用多个工具(比如先 remember 再 dispatch), 但 dispatch 同一时刻只派一个。
 """
@@ -188,26 +189,44 @@ class TurnResult:
     facts_remembered: list[SemanticFact] = field(default_factory=list)
     project_changed: tuple[str, str] | None = None  # (name, brief)
     dag_result: Any = None  # ExecutionResult
+    backend: str = ""
 
 
 class MainAgent:
     """主 Agent。薄、无状态, 状态全在 MemoryStore 里。"""
 
     def __init__(self, config: Config, memory: MemoryStore, detected: dict[str, AgentInfo]):
-        if not config.llm.api_key:
-            raise ValueError(
-                "未配置 LLM API key。请在 config/local.yaml 填 llm.api_key, "
-                "或设环境变量 LLCODE_LLM_API_KEY。"
-            )
         self.config = config
         self.memory = memory
         self.detected = detected
         self.profiles = available_profiles(detected)
-        self.client = OpenAI(api_key=config.llm.api_key, base_url=config.llm.base_url)
         self.model = config.llm.model
         self.mode = config.orchestrator.default_mode  # auto / manual
         # 简短对话历史 (本轮会话; 长期记忆走 MemoryStore)
         self.history: list[dict[str, Any]] = []
+        self.backend = self._select_backend()
+        self.client: OpenAI | None = None
+        if self.backend == "llm":
+            self.client = OpenAI(api_key=config.llm.api_key, base_url=config.llm.base_url)
+        elif not self.backend:
+            raise ValueError(
+                "未配置可用主 Agent。请配置 llm.api_key, 或安装可非交互运行的本地 codex。"
+            )
+
+    def _select_backend(self) -> str:
+        requested = (self.config.orchestrator.main_backend or "auto").lower()
+        if requested == "llm":
+            return "llm" if is_real_llm_api_key(self.config.llm.api_key) else ""
+        if requested == "codex":
+            return "codex" if self._local_main_agent_ready() else ""
+        if is_real_llm_api_key(self.config.llm.api_key):
+            return "llm"
+        return "codex" if self._local_main_agent_ready() else ""
+
+    def _local_main_agent_ready(self) -> bool:
+        name = self.config.orchestrator.main_local_agent or "codex"
+        info = self.detected.get(name)
+        return bool(info and info.found and info.non_interactive_ok and info.status in ("ready", "warning"))
 
     def _system_prompt(self) -> str:
         prof_lines = []
@@ -216,7 +235,7 @@ class MainAgent:
                 f"- {name} ({p.role})\n"
                 f"    擅长: {', '.join(p.best_for)}\n"
                 f"    不适合: {', '.join(p.avoid_for)}"
-                + ("\n    ⚠ 必须给清晰任务" if p.needs_explicit_prompt else "")
+                + ("\n    [WARN] 必须给清晰任务" if p.needs_explicit_prompt else "")
             )
         profiles_text = "\n".join(prof_lines) if prof_lines else "(暂无可用子 agent)"
 
@@ -230,6 +249,9 @@ class MainAgent:
     def chat(self, user_message: str, on_chunk=None) -> TurnResult:
         """处理用户一条消息, 返回这轮的结果。"""
         result = TurnResult()
+        result.backend = self.backend
+        if self.backend == "codex":
+            return self._chat_with_local_main_agent(user_message, result, on_chunk)
 
         messages = [{"role": "system", "content": self._system_prompt()}]
         messages.extend(self.history)
@@ -239,6 +261,7 @@ class MainAgent:
         max_iterations = 8
         for _ in range(max_iterations):
             try:
+                assert self.client is not None
                 resp = self.client.chat.completions.create(
                     model=self.model,
                     messages=messages,
@@ -253,7 +276,7 @@ class MainAgent:
             msg = resp.choices[0].message
             messages.append(msg.model_dump(exclude_none=True))
 
-            # 没有工具调用 → 用正文收口
+            # 没有工具调用 -> 用正文收口
             if not msg.tool_calls:
                 if msg.content:
                     result.reply_text = msg.content
@@ -281,7 +304,7 @@ class MainAgent:
             # 如果这轮有 dispatch, 子 agent 已执行完, 让 LLM 再走一轮做总结(reply)
             if result.dispatched_agent and not result.reply_text:
                 continue
-            # 没有 dispatch 且没有更多工具调用 → 结束
+            # 没有 dispatch 且没有更多工具调用 -> 结束
             if not msg.tool_calls:
                 break
 
@@ -306,6 +329,46 @@ class MainAgent:
 
         return result
 
+    def _chat_with_local_main_agent(self, user_message: str, result: TurnResult, on_chunk=None) -> TurnResult:
+        """Use local codex as a read-only main-agent reply backend."""
+        memory_text = self.memory.render_recall_for_prompt(
+            user_message,
+            self.memory.core.current_project,
+            self.config.memory.recall_top_k,
+        )
+        prompt = (
+            "你是 LLCode 的主 Agent，正在通过飞书或本地 UI 和用户对话。\n"
+            "请直接回复用户，不要修改文件，不要执行命令，不要要求用户再去配置 LLM API key。\n"
+            "如果用户提出开发任务，先给出清晰的下一步建议；如果只是聊天或问状态，就简洁回答。\n\n"
+            f"当前项目: {self.memory.core.current_project}\n"
+            f"记忆召回:\n{memory_text}\n\n"
+            f"用户消息:\n{user_message}"
+        )
+        adapter = self._configured_adapter_for(self.config.orchestrator.main_local_agent or "codex", read_only=True)
+        run = run_adapter(adapter, prompt, on_chunk=on_chunk)
+        result.dispatched_agent = adapter.name
+        result.dispatched_task = "main-agent local reply"
+        result.agent_result = run
+        result.reply_text = run.summary or run.output.strip()
+        if not run.success:
+            result.reply_text = (
+                "LLCode 收到消息了，但本地 Codex 主 Agent 调用失败。"
+                f"{(' 错误: ' + run.error) if run.error else ''}"
+            )
+        self.memory.add_episodic(
+            project=self.memory.core.current_project,
+            user_message=user_message,
+            agents=[adapter.name],
+            action=result.dispatched_task,
+            result=result.reply_text[:300],
+            success=run.success,
+        )
+        self.history.append({"role": "user", "content": user_message})
+        self.history.append({"role": "assistant", "content": result.reply_text})
+        if len(self.history) > 20:
+            self.history = self.history[-20:]
+        return result
+
     def _handle_tool(self, fn: str, args: dict, result: TurnResult, on_chunk=None) -> str:
         """执行单个工具调用, 返回给 LLM 的结果文本。"""
         if fn == "reply":
@@ -321,7 +384,7 @@ class MainAgent:
                 return f"错误: {agent} 不可用或未检测到"
             console.print(f"[cyan]分工决策:[/cyan] {agent} ← {reason}")
             console.print(f"[dim]任务: {task}[/dim]")
-            r = run_agent(agent, task, timeout=self._agent_timeout(agent), on_chunk=on_chunk)
+            r = self._run_configured_agent(agent, task, on_chunk)
             result.dispatched_agent = agent
             result.dispatched_task = task
             result.agent_result = r
@@ -355,7 +418,7 @@ class MainAgent:
         return "未知工具"
 
     def _handle_plan_tasks(self, args: dict, result: TurnResult, on_chunk=None) -> str:
-        """处理 plan_tasks: 拆计划 → (手动确认) → DAG 执行。"""
+        """处理 plan_tasks: 拆计划 -> (手动确认) -> DAG 执行。"""
         raw_tasks = args.get("tasks", [])
         reasoning = args.get("reasoning", "")
 
@@ -371,7 +434,11 @@ class MainAgent:
             ))
 
         # 过滤掉不可用的 agent
+        before = len(tasks)
         tasks = [t for t in tasks if t.agent in self.profiles]
+        dropped = before - len(tasks)
+        if dropped:
+            console.print(f"[yellow]⚠ 已跳过 {dropped} 个不可用 agent 的子任务[/yellow]")
         if not tasks:
             return "错误: 所有子任务指定的 agent 都不可用"
 
@@ -379,7 +446,7 @@ class MainAgent:
         console.print(f"\n[cyan]分工理由:[/cyan] {reasoning}")
         self._show_plan(tasks)
 
-        # 手动模式 → 让用户确认
+        # 手动模式 -> 让用户确认
         if self.mode == "manual":
             confirmed = self._confirm_plan(tasks)
             if not confirmed:
@@ -388,7 +455,7 @@ class MainAgent:
         # DAG 执行
         dag_result = execute_plan(
             tasks,
-            lambda a, t, c: run_agent(a, t, timeout=self._agent_timeout(a), on_chunk=on_chunk),
+            lambda a, t, c: self._run_configured_agent(a, f"{t}\n\n上游上下文:\n{c}" if c else t, on_chunk),
             max_concurrency=self.config.orchestrator.max_concurrency,
         )
         result.dag_result = dag_result
@@ -412,9 +479,9 @@ class MainAgent:
     def _confirm_plan(self, tasks: list[SubTask]) -> bool:
         """手动模式下让用户确认/调整计划。返回是否继续执行。"""
         console.print("\n[yellow]手动模式: 请确认任务分配。输入:[/yellow]")
-        console.print("  [green]y[/green] 或回车 → 确认执行")
-        console.print("  [red]n[/red] → 取消")
-        console.print("  [dim]edit [任务号] [新agent] → 修改某个任务的 agent[/dim]")
+        console.print("  [green]y[/green] 或回车 -> 确认执行")
+        console.print("  [red]n[/red] -> 取消")
+        console.print("  [dim]edit [任务号] [新agent] -> 修改某个任务的 agent[/dim]")
         try:
             inp = Prompt.ask("[bold]确认?[/bold]", default="y").strip().lower()
         except (EOFError, KeyboardInterrupt):
@@ -446,7 +513,7 @@ class MainAgent:
                 console.print(f"[yellow]agent {new_agent} 不可用[/yellow]")
                 return self._confirm_plan(tasks)
             tasks[idx].agent = new_agent
-            console.print(f"[green]已更新: 任务 {idx+1} → {new_agent}[/green]")
+            console.print(f"[green]已更新: 任务 {idx+1} -> {new_agent}[/green]")
             return self._confirm_plan(tasks)  # 重新确认
         except (ValueError, IndexError):
             console.print("[yellow]无效的编辑格式[/yellow]")
@@ -457,3 +524,25 @@ class MainAgent:
         if ac:
             return ac.timeout
         return 300
+
+    def _configured_adapter_for(self, agent: str, *, read_only: bool = False):
+        ac = self.config.agents.get(agent)
+        command = ac.command if ac and ac.command else None
+        if read_only and agent == "codex":
+            command = (
+                "codex exec -c approval_policy=\"never\" --skip-git-repo-check "
+                "--sandbox read-only --json --output-last-message {outfile} {prompt}"
+            )
+        if ac:
+            return adapter_for(
+                agent,
+                command_template=command,
+                cwd=ac.cwd or None,
+                timeout=ac.timeout,
+                env=ac.env,
+            )
+        return adapter_for(agent, command_template=command, timeout=self._agent_timeout(agent))
+
+    def _run_configured_agent(self, agent: str, task: str, on_chunk=None) -> AgentRunResult:
+        adapter = self._configured_adapter_for(agent)
+        return run_adapter(adapter, task, on_chunk=on_chunk)

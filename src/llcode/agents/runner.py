@@ -1,21 +1,21 @@
-"""子 agent runner — 主 agent 通过它调用本机 codex/claude/zcode/antigravity。
+"""Sub-agent runner and adapter layer.
 
-设计原则 (PLAN §0):
-- 子 agent 零二次开发。runner 只做"启动 CLI → 传 prompt → 收 stdout/产出文件 → 返回结构化摘要"。
-- 子 agent 自带的 MCP/skill/plugin 由它自己加载, runner 不碰。
-
-返回 AgentRunResult, 包含: 成功标志 / 主 agent 能看懂的摘要 / 产出文件 / 原始输出。
+The runner stays deliberately thin: it starts an existing local agent process,
+passes a prompt, streams stdout events, and returns a structured summary.  The
+adapter model keeps subprocess details out of the orchestrator so ACP/MCP/SDK
+transports can be added later without changing the DAG layer.
 """
 from __future__ import annotations
 
 import json
-import re
+import os
 import subprocess
 import tempfile
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Callable
 
 from rich.console import Console
 
@@ -26,15 +26,15 @@ console = Console()
 class AgentRunResult:
     agent: str
     success: bool
-    summary: str  # 给主 agent 看的一句话结论
-    output: str = ""  # 原始 stdout (截断)
-    artifacts: list[str] = field(default_factory=list)  # 产出文件路径
+    summary: str = ""
+    output: str = ""
+    artifacts: list[str] = field(default_factory=list)
     elapsed: float = 0.0
     error: str = ""
 
     def to_llm_text(self) -> str:
-        """渲染成主 agent/LLM 能直接读懂的文本块。"""
-        head = f"[{self.agent}] {'✓ 成功' if self.success else '✗ 失败'} ({self.elapsed:.1f}s)"
+        """Render a compact block the main agent can summarize."""
+        head = f"[{self.agent}] {'[OK] 成功' if self.success else '[FAIL] 失败'} ({self.elapsed:.1f}s)"
         body = self.summary or self.output[:1500]
         parts = [head, body]
         if self.artifacts:
@@ -44,18 +44,71 @@ class AgentRunResult:
         return "\n".join(parts)
 
 
-# 每种 agent 的默认非交互命令模板。{prompt} {outfile} 由 runner 填充。
+@dataclass
+class AgentAdapter:
+    """Runnable adapter config for one local agent.
+
+    status/command/env/cwd/capabilities/timeout are intentionally explicit:
+    v0.2 uses subprocess, while future ACP/MCP/SDK transports can keep the same
+    scheduling interface.
+    """
+
+    name: str
+    status: str = "ready"
+    command: str = ""
+    env: dict[str, str] = field(default_factory=dict)
+    cwd: str = ""
+    capabilities: list[str] = field(default_factory=list)
+    timeout: int = 300
+
+    @property
+    def runnable(self) -> bool:
+        return self.status == "ready" and bool(self.command)
+
+
+# Default non-interactive command templates. {prompt} and {outfile} are filled
+# by run_adapter. zcode is intentionally absent: it is currently desktop-only on
+# this machine unless the detector finds a real non-interactive CLI.
 DEFAULT_TEMPLATES: dict[str, str] = {
-    # codex exec: --json 给事件流, --output-last-message 把最终消息写到文件(最可靠)
     "codex": "codex exec -c service_tier=\"fast\" --skip-git-repo-check --sandbox workspace-write --json --output-last-message {outfile} {prompt}",
     "claude": "claude -p --output-format json {prompt}",
-    "zcode": "zcode --print {prompt}",
     "antigravity": "agy -p {prompt}",
+    # Optional third-party adapter. Users can override this in local.yaml if
+    # their installed OpenCode version exposes a different non-interactive CLI.
+    "opencode": "opencode run {prompt}",
+}
+
+DEFAULT_CAPABILITIES: dict[str, list[str]] = {
+    "codex": ["code", "edit", "test", "json-events"],
+    "claude": ["plan", "review", "docs", "json-output"],
+    "antigravity": ["frontend", "visual", "prototype"],
+    "opencode": ["code", "plan", "third-party"],
 }
 
 
+def adapter_for(
+    agent: str,
+    *,
+    command_template: str | None = None,
+    cwd: str | Path | None = None,
+    timeout: int = 300,
+    status: str = "ready",
+    env: dict[str, str] | None = None,
+) -> AgentAdapter:
+    """Build a default subprocess adapter."""
+    return AgentAdapter(
+        name=agent,
+        status=status,
+        command=command_template or DEFAULT_TEMPLATES.get(agent, ""),
+        env=env or {},
+        cwd=str(cwd) if cwd else "",
+        capabilities=DEFAULT_CAPABILITIES.get(agent, []),
+        timeout=timeout,
+    )
+
+
 def _quote_prompt(prompt: str) -> str:
-    """Windows 下用双引号包住 prompt, 并转义内部双引号。"""
+    """Quote a prompt for Windows shell command templates."""
     return '"' + prompt.replace('"', '\\"') + '"'
 
 
@@ -66,88 +119,117 @@ def run_agent(
     timeout: int = 300,
     command_template: str | None = None,
     cwd: str | Path | None = None,
-    on_chunk: Any = None,
+    on_chunk: Callable[[str], None] | None = None,
 ) -> AgentRunResult:
-    """调用一个子 agent。
+    """Call a sub-agent using its default adapter."""
+    adapter = adapter_for(
+        agent,
+        command_template=command_template,
+        cwd=cwd,
+        timeout=timeout,
+    )
+    return run_adapter(adapter, prompt, on_chunk=on_chunk)
 
-    on_chunk(str): 可选回调, 收到 stdout 增量时调用 (用于实时面板 §8)。
-    """
-    template = command_template or DEFAULT_TEMPLATES.get(agent, "")
-    if not template:
-        return AgentRunResult(agent=agent, success=False, error=f"未知 agent: {agent}")
 
-    # 给产出文件准备临时路径 (codex --output-last-message 用)
+def run_adapter(
+    adapter: AgentAdapter,
+    prompt: str,
+    *,
+    on_chunk: Callable[[str], None] | None = None,
+) -> AgentRunResult:
+    """Call a configured subprocess adapter."""
+    if not adapter.command:
+        return AgentRunResult(agent=adapter.name, success=False, error=f"未知 agent: {adapter.name}")
+    if not adapter.runnable:
+        return AgentRunResult(
+            agent=adapter.name,
+            success=False,
+            error=f"{adapter.name} 当前状态不可运行: {adapter.status}",
+        )
+
     tmpdir = Path(tempfile.gettempdir()) / "llcode"
     tmpdir.mkdir(parents=True, exist_ok=True)
-    outfile = tmpdir / f"{agent}_{int(time.time()*1000)}.out"
+    outfile = tmpdir / f"{adapter.name}_{int(time.time() * 1000)}.out"
 
-    filled = template.format(
+    filled = adapter.command.format(
         prompt=_quote_prompt(prompt),
         outfile=str(outfile),
     )
 
-    console.print(f"[dim]→ 调用 {agent}...[/dim]")
+    console.print(f"[dim]-> 调用 {adapter.name}...[/dim]")
     start = time.time()
     output_parts: list[str] = []
     error_parts: list[str] = []
+    env = os.environ.copy()
+    env.update(adapter.env)
 
     try:
-        # 逐行读 stdout, 既收集也回调 (实时面板)
         proc = subprocess.Popen(
             filled,
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             shell=True,
-            cwd=str(cwd) if cwd else None,
+            cwd=adapter.cwd or None,
+            env=env,
             text=True,
             encoding="utf-8",
             errors="replace",
             bufsize=1,
         )
-        assert proc.stdout is not None
-        try:
-            while proc.poll() is None:
-                line = proc.stdout.readline()
-                if not line:
-                    if proc.poll() is not None:
+        def drain(stream, sink: list[str], emit: bool = False) -> None:
+            if stream is None:
+                return
+            try:
+                for line in iter(stream.readline, ""):
+                    if not line:
                         break
-                    time.sleep(0.01)
-                    continue
-                output_parts.append(line)
-                if on_chunk:
-                    try:
+                    sink.append(line)
+                    if emit and on_chunk:
                         on_chunk(line.rstrip("\n"))
-                    except Exception:
-                        pass
-            # 收尾
-            rest, err = proc.communicate(timeout=max(1, timeout - (time.time() - start)))
-            if rest:
-                output_parts.append(rest)
-            if err:
-                error_parts.append(err)
+            except Exception as e:  # noqa: BLE001
+                sink.append(f"\n[stream read failed: {e}]\n")
+
+        stdout_thread = threading.Thread(
+            target=drain,
+            args=(getattr(proc, "stdout", None), output_parts, True),
+            daemon=True,
+        )
+        stderr_thread = threading.Thread(
+            target=drain,
+            args=(getattr(proc, "stderr", None), error_parts, False),
+            daemon=True,
+        )
+        stdout_thread.start()
+        stderr_thread.start()
+        try:
+            proc.wait(timeout=adapter.timeout)
+            stdout_thread.join(timeout=1)
+            stderr_thread.join(timeout=1)
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait()
+            stdout_thread.join(timeout=1)
+            stderr_thread.join(timeout=1)
             return AgentRunResult(
-                agent=agent, success=False,
-                summary="", output="".join(output_parts),
+                agent=adapter.name,
+                success=False,
+                output="".join(output_parts),
                 elapsed=time.time() - start,
-                error=f"超时 ({timeout}s) 已终止",
+                error=f"超时 ({adapter.timeout}s) 已终止",
             )
     except FileNotFoundError:
-        return AgentRunResult(agent=agent, success=False, error=f"{agent} 未安装或不在 PATH")
-    except Exception as e:
-        return AgentRunResult(agent=agent, success=False, error=f"调用异常: {e}")
+        return AgentRunResult(agent=adapter.name, success=False, error=f"{adapter.name} 未安装或不在 PATH")
+    except Exception as e:  # noqa: BLE001
+        return AgentRunResult(agent=adapter.name, success=False, error=f"调用异常: {e}")
 
     elapsed = time.time() - start
     raw = "".join(output_parts)
     err = "".join(error_parts)
-
-    # ---- 解析产出 ----
-    summary, artifacts, success = _parse_output(agent, raw, outfile, err)
+    summary, artifacts, success = _parse_output(adapter.name, raw, outfile, err)
 
     return AgentRunResult(
-        agent=agent,
+        agent=adapter.name,
         success=success,
         summary=summary,
         output=raw,
@@ -158,19 +240,14 @@ def run_agent(
 
 
 def _parse_output(agent: str, raw: str, outfile: Path, err: str) -> tuple[str, list[str], bool]:
-    """从原始输出里提取: (摘要, 产出文件, 是否成功)。
-
-    各 agent 输出格式不同, 分别处理。
-    """
+    """Extract a summary, artifact list, and success flag from raw output."""
     artifacts: list[str] = []
 
-    # codex: 优先读 --output-last-message 文件 (最干净)
     if agent == "codex":
         if outfile.exists():
             last = outfile.read_text(encoding="utf-8", errors="replace").strip()
             if last:
                 return _summarize_text(last), artifacts, True
-        # 兜底: 从 JSONL 事件流里找 final_message
         last_msg = _extract_codex_final(raw)
         if last_msg:
             return _summarize_text(last_msg), artifacts, True
@@ -178,7 +255,6 @@ def _parse_output(agent: str, raw: str, outfile: Path, err: str) -> tuple[str, l
             return _summarize_text(raw), artifacts, True
         return "", artifacts, False
 
-    # claude: --output-format json, 有 result 字段
     if agent == "claude":
         msg = _extract_claude_result(raw)
         if msg:
@@ -187,7 +263,6 @@ def _parse_output(agent: str, raw: str, outfile: Path, err: str) -> tuple[str, l
             return _summarize_text(raw), artifacts, True
         return "", artifacts, False
 
-    # 其它 (zcode/antigravity): 直接用 stdout 文本
     text = raw.strip()
     if text:
         return _summarize_text(text), artifacts, True
@@ -197,7 +272,7 @@ def _parse_output(agent: str, raw: str, outfile: Path, err: str) -> tuple[str, l
 
 
 def _extract_codex_final(jsonl: str) -> str:
-    """从 codex --json 的事件流里抽最终消息文本。"""
+    """Extract the final text from codex --json event output."""
     last_text = ""
     for line in jsonl.splitlines():
         line = line.strip()
@@ -222,9 +297,8 @@ def _extract_codex_final(jsonl: str) -> str:
 
 
 def _extract_claude_result(raw: str) -> str:
-    """claude --output-format json: 找 {result: ...}。"""
+    """Extract Claude's result field from JSON output."""
     text = raw.strip()
-    # 可能有多行, 取最后一个完整 JSON
     for cand in reversed(text.splitlines()):
         cand = cand.strip()
         if not cand.startswith("{"):
@@ -235,7 +309,6 @@ def _extract_claude_result(raw: str) -> str:
             continue
         if "result" in d:
             return str(d["result"])
-    # 整体尝试
     try:
         d = json.loads(text)
         if "result" in d:
@@ -246,12 +319,9 @@ def _extract_claude_result(raw: str) -> str:
 
 
 def _summarize_text(text: str, max_len: int = 800) -> str:
-    """把可能很长的输出压成主 agent 能用的摘要。
-
-    Phase 0: 简单截断 + 取首尾。Phase 1: 让主 agent 自己二次摘要。
-    """
+    """Trim long output into a summary suitable for the main agent."""
     text = text.strip()
     if len(text) <= max_len:
         return text
     half = max_len // 2
-    return text[:half] + f"\n…[省略 {len(text) - max_len} 字]…\n" + text[-half:]
+    return text[:half] + f"\n...[omit {len(text) - max_len} chars]...\n" + text[-half:]

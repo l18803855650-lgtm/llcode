@@ -47,6 +47,14 @@ PROFILES: dict[str, AgentProfile] = {
         best_for=["做界面", "可视化图表", "前端原型"],
         avoid_for=["纯后端逻辑", "headless 输出不稳时降级"],
     ),
+    "opencode": AgentProfile(
+        name="opencode",
+        role="第三方 coding agent — 用于验证可插拔 agent 适配层",
+        strength=["代码生成", "规划", "第三方 CLI 集成"],
+        best_for=["验证多 agent 适配", "明确的代码任务", "只读规划"],
+        avoid_for=["命令模板未确认时的关键写入任务"],
+        needs_explicit_prompt=True,
+    ),
 }
 
 

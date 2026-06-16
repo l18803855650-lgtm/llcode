@@ -17,19 +17,51 @@ agents:
     command: "claude -p --output-format json {prompt}"
     timeout: 300
   zcode:
-    command: "zcode --print {prompt}"
+    command: ""
     timeout: 120
+    desktop_only: true
   antigravity:
     command: "agy -p {prompt}"
     timeout: 300
     headless_warning: true   # agy v2 headless 可能不稳
+  opencode:
+    command: "opencode run {prompt}"
+    timeout: 300
 
 # 记忆系统
 memory:
   root: "./data/memory"      # 记忆根目录
   recall_top_k: 8            # 召回时取最相似的几条
 
+# 运行追踪
+runtime:
+  runs_root: "./data/runs"   # 每次 llcode run 的 plan/events/summary
+  project_root: "./data/memory/projects"
+
+# 飞书连接。
+# 默认走 llcode ui 里的“扫码创建/授权个人应用”，扫码成功后会自动把 app_id/app_secret
+# 写入 config/local.yaml。只有要接入已有自建应用时，才需要手动填写下面字段。
+feishu:
+  app_id: ""
+  app_secret: ""
+  encrypt_key: ""
+  verification_token: ""
+  domain: "https://open.feishu.cn"
+  enabled: false
+  auto_reply: true
+  project: "llcode"
+  mode: "chat"
+  scopes: []
+
+# 本地 Web 控制台
+ui:
+  host: "127.0.0.1"
+  port: 8765
+  open_browser: true
+
 # 主 agent
 orchestrator:
   max_concurrency: 3         # 并行子 agent 数上限
   default_mode: "auto"       # auto(自动分工) | manual(手动指派)
+  main_backend: "auto"       # auto = 真实 llm.api_key 优先, 否则用本地 codex
+  main_local_agent: "codex"  # 当前仅建议 codex; zcode 暂按 desktop-only 处理

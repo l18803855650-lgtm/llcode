@@ -35,6 +35,7 @@ class AgentInfo:
     non_interactive_ok: bool = False  # 能否非交互调用
     status: str = "missing"  # ready | warning | missing
     note: str = ""
+    capabilities: list[str] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -98,6 +99,7 @@ def detect_all() -> dict[str, AgentInfo]:
         "claude": (["claude", "--version"], ["claude"]),
         "zcode": (["zcode", "--version"], ["zcode"]),
         "antigravity": (["agy", "--version"], ["agy", "antigravity"]),
+        "opencode": (["opencode", "--version"], ["opencode"]),
     }
 
     for name, (ver_cmd, names) in targets.items():
@@ -124,9 +126,19 @@ def detect_all() -> dict[str, AgentInfo]:
             if name == "antigravity":
                 info.note = "agy v2 headless 输出捕获可能不稳, 调用时降级处理"
                 info.status = "warning"
+            elif name == "opencode":
+                info.note = "第三方 coding agent; 命令模板可在 config/local.yaml 覆盖"
+            elif name == "zcode":
+                info.non_interactive_ok = False
+                info.status = "warning"
+                info.note = (
+                    "ZCode 即使存在命令入口, 当前仍按 desktop-only 处理; "
+                    "默认不进入派活候选, 直到确认稳定非交互 CLI。"
+                )
         else:
             info.status = "missing"
             info.note = "未检测到, 不会被派活"
+        info.capabilities = _capabilities_for(name)
         result[name] = info
 
     # 3. zcode 特殊处理: 它是桌面应用(Electron), 默认没有 PATH 上的 CLI 入口。
@@ -141,6 +153,7 @@ def detect_all() -> dict[str, AgentInfo]:
             zc.version = "(桌面应用)"
             zc.non_interactive_ok = False
             zc.status = "warning"
+            zc.capabilities = _capabilities_for("zcode")
             zc.note = (
                 "ZCode 是桌面应用, 无标准 CLI 入口(不像 codex/claude)。"
                 "暂不可被 spawn 调用; 其能力(MCP/skill)在 IDE 内部使用。"
@@ -150,6 +163,16 @@ def detect_all() -> dict[str, AgentInfo]:
             zc.note = "未检测到 ZCode 桌面应用"
 
     return result
+
+
+def _capabilities_for(name: str) -> list[str]:
+    return {
+        "codex": ["code", "edit", "test", "json-events"],
+        "claude": ["plan", "review", "docs", "json-output"],
+        "zcode": ["desktop", "mcp-in-ide"],
+        "antigravity": ["frontend", "visual", "prototype"],
+        "opencode": ["code", "plan", "third-party"],
+    }.get(name, [])
 
 
 def print_detection_table(infos: dict[str, AgentInfo]) -> None:
@@ -162,7 +185,11 @@ def print_detection_table(infos: dict[str, AgentInfo]) -> None:
     table.add_column("路径", style="dim", overflow="fold")
     table.add_column("备注", style="yellow")
 
-    status_style = {"ready": "[green]✓ ready[/green]", "warning": "[yellow]⚠ warning[/yellow]", "missing": "[red]✗ missing[/red]"}
+    status_style = {
+        "ready": "[green][OK] ready[/green]",
+        "warning": "[yellow][WARN] warning[/yellow]",
+        "missing": "[red][MISS] missing[/red]",
+    }
     for name, info in infos.items():
         table.add_row(
             name,

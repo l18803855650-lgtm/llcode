@@ -27,6 +27,8 @@ class LLMConfig:
 class AgentCommandConfig:
     command: str = ""
     timeout: int = 300
+    cwd: str = ""
+    env: dict[str, str] = field(default_factory=dict)
     extra: dict[str, Any] = field(default_factory=dict)
 
 
@@ -40,6 +42,35 @@ class MemoryConfig:
 class OrchestratorConfig:
     max_concurrency: int = 3
     default_mode: str = "auto"  # auto | manual
+    main_backend: str = "auto"  # auto | llm | codex
+    main_local_agent: str = "codex"
+
+
+@dataclass
+class RuntimeConfig:
+    runs_root: str = "./data/runs"
+    project_root: str = "./data/memory/projects"
+
+
+@dataclass
+class FeishuConfig:
+    app_id: str = ""
+    app_secret: str = ""
+    encrypt_key: str = ""
+    verification_token: str = ""
+    domain: str = "https://open.feishu.cn"
+    enabled: bool = False
+    auto_reply: bool = True
+    project: str = "llcode"
+    mode: str = "chat"  # chat | plan | build
+    scopes: list[str] = field(default_factory=list)
+
+
+@dataclass
+class UiConfig:
+    host: str = "127.0.0.1"
+    port: int = 8765
+    open_browser: bool = True
 
 
 @dataclass
@@ -48,6 +79,9 @@ class Config:
     agents: dict[str, AgentCommandConfig] = field(default_factory=dict)
     memory: MemoryConfig = field(default_factory=MemoryConfig)
     orchestrator: OrchestratorConfig = field(default_factory=OrchestratorConfig)
+    runtime: RuntimeConfig = field(default_factory=RuntimeConfig)
+    feishu: FeishuConfig = field(default_factory=FeishuConfig)
+    ui: UiConfig = field(default_factory=UiConfig)
     raw: dict[str, Any] = field(default_factory=dict)
 
     @property
@@ -64,6 +98,24 @@ def _load_yaml(path: Path) -> dict[str, Any]:
     with path.open("r", encoding="utf-8") as f:
         data = yaml.safe_load(f) or {}
     return data if isinstance(data, dict) else {}
+
+
+def is_real_llm_api_key(value: str) -> bool:
+    """Return True only for a configured, non-placeholder LLM key."""
+    key = (value or "").strip()
+    if not key:
+        return False
+    upper = key.upper()
+    placeholders = (
+        "SK-XXXXXXXXXXXXXXXXXXXXXXXX",
+        "SK-REPLACE_WITH_YOUR_KEY",
+        "REPLACE_WITH_YOUR_KEY",
+    )
+    if upper in placeholders:
+        return False
+    if "REPLACE" in upper or "XXXXXXXX" in upper:
+        return False
+    return True
 
 
 def load_config(explicit_path: str | None = None) -> Config:
@@ -87,10 +139,12 @@ def load_config(explicit_path: str | None = None) -> Config:
     for name, ac in (merged.get("agents") or {}).items():
         if not isinstance(ac, dict):
             continue
-        extra = {k: v for k, v in ac.items() if k not in ("command", "timeout")}
+        extra = {k: v for k, v in ac.items() if k not in ("command", "timeout", "cwd", "env")}
         cfg.agents[name] = AgentCommandConfig(
             command=ac.get("command", ""),
             timeout=int(ac.get("timeout", 300)),
+            cwd=ac.get("cwd", ""),
+            env=ac.get("env", {}) if isinstance(ac.get("env", {}), dict) else {},
             extra=extra,
         )
 
@@ -104,6 +158,39 @@ def load_config(explicit_path: str | None = None) -> Config:
     cfg.orchestrator = OrchestratorConfig(
         max_concurrency=int(orch.get("max_concurrency", cfg.orchestrator.max_concurrency)),
         default_mode=orch.get("default_mode", cfg.orchestrator.default_mode),
+        main_backend=orch.get("main_backend", cfg.orchestrator.main_backend),
+        main_local_agent=orch.get("main_local_agent", cfg.orchestrator.main_local_agent),
+    )
+
+    runtime = merged.get("runtime", {})
+    cfg.runtime = RuntimeConfig(
+        runs_root=runtime.get("runs_root", cfg.runtime.runs_root),
+        project_root=runtime.get("project_root", cfg.runtime.project_root),
+    )
+
+    feishu = merged.get("feishu", {})
+    scopes = feishu.get("scopes", cfg.feishu.scopes)
+    cfg.feishu = FeishuConfig(
+        app_id=os.environ.get("LLCODE_FEISHU_APP_ID", feishu.get("app_id", cfg.feishu.app_id)),
+        app_secret=os.environ.get("LLCODE_FEISHU_APP_SECRET", feishu.get("app_secret", cfg.feishu.app_secret)),
+        encrypt_key=os.environ.get("LLCODE_FEISHU_ENCRYPT_KEY", feishu.get("encrypt_key", cfg.feishu.encrypt_key)),
+        verification_token=os.environ.get(
+            "LLCODE_FEISHU_VERIFICATION_TOKEN",
+            feishu.get("verification_token", cfg.feishu.verification_token),
+        ),
+        domain=os.environ.get("LLCODE_FEISHU_DOMAIN", feishu.get("domain", cfg.feishu.domain)),
+        enabled=bool(feishu.get("enabled", cfg.feishu.enabled)),
+        auto_reply=bool(feishu.get("auto_reply", cfg.feishu.auto_reply)),
+        project=feishu.get("project", cfg.feishu.project),
+        mode=feishu.get("mode", cfg.feishu.mode),
+        scopes=list(scopes) if isinstance(scopes, list) else [],
+    )
+
+    ui = merged.get("ui", {})
+    cfg.ui = UiConfig(
+        host=ui.get("host", cfg.ui.host),
+        port=int(ui.get("port", cfg.ui.port)),
+        open_browser=bool(ui.get("open_browser", cfg.ui.open_browser)),
     )
 
     return cfg
