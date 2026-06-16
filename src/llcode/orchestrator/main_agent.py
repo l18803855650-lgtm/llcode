@@ -1,0 +1,314 @@
+"""主 Agent — 薄调度层。对应 PLAN §4。
+
+它本身尽量无状态: 每次对话先召回记忆 → 理解意图 → 决策(自答/派子agent) → 收口 → 写记忆。
+
+决策通过 LLM 的 tool/function calling 实现:
+- reply(text):       直接回复你 (闲聊/问答/无需动手)
+- dispatch(agent, task): 把任务派给某个子 agent
+- remember(fact):    记一条 L3 事实
+- set_project(name, brief): 切换/新建当前项目
+
+Phase 0: 单步调度 (一次 dispatch)。Phase 2 加并行/串行 DAG。
+"""
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from typing import Any
+
+from openai import OpenAI
+from rich.console import Console
+from rich.panel import Panel
+
+from ..config import Config
+from ..memory import MemoryStore, SemanticFact
+from ..agents import (
+    AgentInfo,
+    AgentProfile,
+    run_agent,
+    available_profiles,
+)
+
+console = Console()
+
+
+# ---------- 给 LLM 用的工具定义 (function calling) ----------
+TOOLS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "reply",
+            "description": "直接回复用户。用于闲聊、问答、或任务完成后给用户总结。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "text": {"type": "string", "description": "要回复给用户的完整内容"},
+                },
+                "required": ["text"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "dispatch",
+            "description": "把一个任务派给某个子 agent 执行。一次只派一个 agent 一个任务。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "agent": {
+                        "type": "string",
+                        "description": "目标子 agent 名: codex / claude / zcode / antigravity",
+                        "enum": ["codex", "claude", "zcode", "antigravity"],
+                    },
+                    "task": {
+                        "type": "string",
+                        "description": "给子 agent 的清晰、自包含的任务描述(不是给用户的,是给干活 agent 的)",
+                    },
+                    "reason": {
+                        "type": "string",
+                        "description": "为什么选这个 agent (一句话, 给用户看)",
+                    },
+                },
+                "required": ["agent", "task", "reason"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "remember",
+            "description": "把一条稳定的事实或偏好写进长期记忆。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "subject": {"type": "string", "description": "主体, 如 user / 项目名"},
+                    "relation": {"type": "string", "description": "关系, 如 偏好/技术栈/环境"},
+                    "obj": {"type": "string", "description": "客体/值"},
+                },
+                "required": ["subject", "relation", "obj"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "set_project",
+            "description": "切换或新建当前正在做的项目(更新工作记忆)。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "description": "项目名"},
+                    "brief": {"type": "string", "description": "一句话项目简介"},
+                },
+                "required": ["name", "brief"],
+            },
+        },
+    },
+]
+
+
+SYSTEM_PROMPT_TEMPLATE = """你是 LLCode 的主 Agent — 一个调度员 + 记账员。
+
+## 你的角色
+你只跟用户对话, 自己不直接干活。真正干活的是本机的子 agent。
+你的职责: ① 理解用户意图 ② 决定派谁干(或自己答) ③ 收口总结 ④ 把重要信息记进长期记忆。
+
+## 可用的子 agent(按能力画像选人, 不要靠名字猜)
+{profiles}
+
+## 调度员硬规则(必须遵守)
+1. 不碰代码的纯讨论/问答 → 你自己用 reply 回答, 不要派 codex。
+2. 需求模糊时 → 先派 claude 或 zcode 出方案, 再派 codex 实现。绝不让 codex 在模糊需求上自由发挥。
+3. 一个子任务只派一个 agent。
+4. 派活时必须给出 reason (为什么选它), 让用户能纠正。
+5. 子 agent 的 needs_explicit_prompt=true 时, 你给的 task 必须清晰、自包含。
+6. 失败可以再试(换更明确的 task)或换 agent; 实在不行就如实告诉用户。
+7. 用户表达的偏好、项目关键决策、重要事实 → 用 remember 记下来。
+
+## 当前记忆背景
+{memory}
+
+## 工作方式
+- 收到用户消息后, 先想清楚: 这是要我(reply)还是要派活(dispatch)?
+- 派活后, 把子 agent 的产出用 reply 总结成用户能懂的话。
+- 同一条消息里你可以调用多个工具(比如先 remember 再 dispatch), 但 dispatch 同一时刻只派一个。
+"""
+
+
+@dataclass
+class TurnResult:
+    """一轮对话的结果。"""
+    reply_text: str = ""
+    dispatched_agent: str = ""
+    dispatched_task: str = ""
+    agent_result: Any = None  # AgentRunResult
+    facts_remembered: list[SemanticFact] = field(default_factory=list)
+    project_changed: tuple[str, str] | None = None  # (name, brief)
+
+
+class MainAgent:
+    """主 Agent。薄、无状态, 状态全在 MemoryStore 里。"""
+
+    def __init__(self, config: Config, memory: MemoryStore, detected: dict[str, AgentInfo]):
+        if not config.llm.api_key:
+            raise ValueError(
+                "未配置 LLM API key。请在 config/local.yaml 填 llm.api_key, "
+                "或设环境变量 LLCODE_LLM_API_KEY。"
+            )
+        self.config = config
+        self.memory = memory
+        self.detected = detected
+        self.profiles = available_profiles(detected)
+        self.client = OpenAI(api_key=config.llm.api_key, base_url=config.llm.base_url)
+        self.model = config.llm.model
+        # 简短对话历史 (本轮会话; 长期记忆走 MemoryStore)
+        self.history: list[dict[str, Any]] = []
+
+    def _system_prompt(self) -> str:
+        prof_lines = []
+        for name, p in self.profiles.items():
+            prof_lines.append(
+                f"- {name} ({p.role})\n"
+                f"    擅长: {', '.join(p.best_for)}\n"
+                f"    不适合: {', '.join(p.avoid_for)}"
+                + ("\n    ⚠ 必须给清晰任务" if p.needs_explicit_prompt else "")
+            )
+        profiles_text = "\n".join(prof_lines) if prof_lines else "(暂无可用子 agent)"
+
+        # 记忆召回: 注入工作记忆(L1) + 已知事实(L3 摘要)
+        facts = self.memory._load_all_facts()[:15]  # noqa: SLF001
+        facts_text = "\n".join(f"- {f.subject} {f.relation} {f.obj}" for f in facts) or "(暂无)"
+        memory_text = f"{self.memory.render_core_for_prompt()}\n已知事实:\n{facts_text}"
+
+        return SYSTEM_PROMPT_TEMPLATE.format(profiles=profiles_text, memory=memory_text)
+
+    def chat(self, user_message: str, on_chunk=None) -> TurnResult:
+        """处理用户一条消息, 返回这轮的结果。"""
+        result = TurnResult()
+
+        messages = [{"role": "system", "content": self._system_prompt()}]
+        messages.extend(self.history)
+        messages.append({"role": "user", "content": user_message})
+
+        # 循环: LLM 可能连续调用多个工具, 直到它用 reply 收口或没工具调用
+        max_iterations = 6
+        for _ in range(max_iterations):
+            try:
+                resp = self.client.chat.completions.create(
+                    model=self.model,
+                    messages=messages,
+                    tools=TOOLS,
+                    tool_choice="auto",
+                    temperature=0.3,
+                )
+            except Exception as e:
+                result.reply_text = f"(调用 LLM 失败: {e})"
+                return result
+
+            msg = resp.choices[0].message
+            messages.append(msg.model_dump(exclude_none=True))
+
+            # 没有工具调用 → 用正文收口
+            if not msg.tool_calls:
+                if msg.content:
+                    result.reply_text = msg.content
+                break
+
+            # 处理每个工具调用
+            for call in msg.tool_calls:
+                fn = call.function.name
+                try:
+                    args = json.loads(call.function.arguments or "{}")
+                except Exception:
+                    args = {}
+
+                tool_output = self._handle_tool(fn, args, result, on_chunk)
+
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": call.id,
+                        "name": fn,
+                        "content": str(tool_output)[:4000],
+                    }
+                )
+
+            # 如果这轮有 dispatch, 子 agent 已执行完, 让 LLM 再走一轮做总结(reply)
+            if result.dispatched_agent and not result.reply_text:
+                continue
+            # 没有 dispatch 且没有更多工具调用 → 结束
+            if not msg.tool_calls:
+                break
+
+        # 没收到任何 reply 内容时, 兜底
+        if not result.reply_text and result.agent_result:
+            result.reply_text = result.agent_result.to_llm_text()
+
+        # 写记忆(L2 情景): 这一轮发生了什么
+        self.memory.add_episodic(
+            project=self.memory.core.current_project,
+            user_message=user_message,
+            agents=([result.dispatched_agent] if result.dispatched_agent else ["self"]),
+            action=result.dispatched_task or "(直接回复)",
+            result=result.reply_text[:300],
+            success=bool(result.reply_text),
+        )
+        self.history.append({"role": "user", "content": user_message})
+        self.history.append({"role": "assistant", "content": result.reply_text})
+        # 历史不要无限长, 留最近若干轮
+        if len(self.history) > 20:
+            self.history = self.history[-20:]
+
+        return result
+
+    def _handle_tool(self, fn: str, args: dict, result: TurnResult, on_chunk=None) -> str:
+        """执行单个工具调用, 返回给 LLM 的结果文本。"""
+        if fn == "reply":
+            result.reply_text = args.get("text", "")
+            console.print(Panel(result.reply_text, title="[bold green]主 Agent 回复[/]", border_style="green"))
+            return "已回复用户"
+
+        if fn == "dispatch":
+            agent = args.get("agent", "")
+            task = args.get("task", "")
+            reason = args.get("reason", "")
+            if agent not in self.profiles:
+                return f"错误: {agent} 不可用或未检测到"
+            console.print(f"[cyan]分工决策:[/cyan] {agent} ← {reason}")
+            console.print(f"[dim]任务: {task}[/dim]")
+            r = run_agent(agent, task, timeout=self._agent_timeout(agent), on_chunk=on_chunk)
+            result.dispatched_agent = agent
+            result.dispatched_task = task
+            result.agent_result = r
+            console.print(r.to_llm_text())
+            return r.to_llm_text()
+
+        if fn == "remember":
+            fact = SemanticFact(
+                subject=args.get("subject", "user"),
+                relation=args.get("relation", ""),
+                obj=args.get("obj", ""),
+            )
+            self.memory.add_fact(fact)
+            result.facts_remembered.append(fact)
+            console.print(f"[magenta]记忆已存:[/magenta] {fact.subject} {fact.relation} {fact.obj}")
+            return "已记住"
+
+        if fn == "set_project":
+            name = args.get("name", "global")
+            brief = args.get("brief", "")
+            self.memory.core.current_project = name
+            self.memory.core.project_brief = brief
+            self.memory.save_core()
+            result.project_changed = (name, brief)
+            console.print(f"[blue]项目切换:[/blue] {name} — {brief}")
+            return f"当前项目设为 {name}"
+
+        return "未知工具"
+
+    def _agent_timeout(self, agent: str) -> int:
+        ac = self.config.agents.get(agent)
+        if ac:
+            return ac.timeout
+        return 300

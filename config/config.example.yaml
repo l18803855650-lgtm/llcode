@@ -1,0 +1,35 @@
+# LLCode 配置模板
+# 复制为 local.yaml 并填入真实值 (local.yaml 不入 git)
+
+# 主 agent 大脑使用的 LLM
+llm:
+  # OpenAI 兼容接口 (支持 OpenAI / 智谱 / DeepSeek / OpenRouter 等)
+  api_key: "sk-xxxxxxxxxxxxxxxxxxxxxxxx"
+  base_url: "https://api.openai.com/v1"   # 智谱: https://open.bigmodel.cn/api/paas/v4
+  model: "gpt-4o-mini"                     # 智谱: glm-4-flash / glm-4-plus
+
+# 子 agent 调用方式 (留空则自动检测)
+agents:
+  codex:
+    command: "codex exec --skip-git-repo-check --json --output-last-message {outfile} {prompt}"
+    timeout: 300
+  claude:
+    command: "claude -p --output-format json {prompt}"
+    timeout: 300
+  zcode:
+    command: "zcode --print {prompt}"
+    timeout: 120
+  antigravity:
+    command: "agy -p {prompt}"
+    timeout: 300
+    headless_warning: true   # agy v2 headless 可能不稳
+
+# 记忆系统
+memory:
+  root: "./data/memory"      # 记忆根目录
+  recall_top_k: 8            # 召回时取最相似的几条
+
+# 主 agent
+orchestrator:
+  max_concurrency: 3         # 并行子 agent 数上限
+  default_mode: "auto"       # auto(自动分工) | manual(手动指派)
