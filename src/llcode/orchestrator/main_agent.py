@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
@@ -26,6 +27,7 @@ from rich.prompt import Prompt
 from rich.table import Table
 
 from ..config import Config, LLMProvider, is_real_llm_api_key
+from ..context_compress import compress_history, count_tokens
 from ..memory import MemoryStore, SemanticFact
 from ..agents import (
     AgentInfo,
@@ -38,6 +40,7 @@ from ..agents import (
 from .dag import SubTask, TaskStatus, execute_plan
 
 console = Console()
+logger = logging.getLogger(__name__)
 
 
 # ---------- 给 LLM 用的工具定义 (function calling) ----------
@@ -233,6 +236,38 @@ class MainAgent:
         info = self.detected.get(name)
         return bool(info and info.found and info.non_interactive_ok and info.status in ("ready", "warning"))
 
+    def _maybe_compress_history(self) -> None:
+        """检查对话历史长度, 超过阈值时自动压缩。"""
+        if not self.history:
+            return
+        threshold = self.config.memory.context_compress_threshold
+        max_messages = self.config.memory.context_max_messages
+
+        # 简单条数检查: 超过 2 倍 max_messages 时直接截断 (不浪费 token 计数)
+        if len(self.history) > max_messages * 2:
+            # 如果有 LLM 后端, 尝试智能压缩
+            if self.backend == "llm" and self.client:
+                try:
+                    cr = compress_history(
+                        self.history,
+                        client=self.client,
+                        model=self.model,
+                        max_messages=max_messages,
+                        threshold_tokens=threshold,
+                    )
+                    if cr.did_compress:
+                        self.history = cr.compressed_messages
+                        console.print(
+                            f"[dim]上下文压缩: {cr.original_tokens} → {cr.compressed_tokens} tokens "
+                            f"(节省 {cr.saved_tokens})[/dim]"
+                        )
+                        return
+                except Exception as e:
+                    logger.warning(f"上下文压缩失败, 降级为截断: {e}")
+
+            # 兜底: 简单截断保留最近消息
+            self.history = self.history[-(max_messages * 2):]
+
     def _system_prompt(self) -> str:
         prof_lines = []
         for name, p in self.profiles.items():
@@ -259,7 +294,13 @@ class MainAgent:
             return self._chat_with_local_main_agent(user_message, result, on_chunk)
 
         messages = [{"role": "system", "content": self._system_prompt()}]
-        messages.extend(self.history)
+        # 压缩后的历史可能包含 system 角色的摘要消息, 需要合并到对话中
+        for msg in self.history:
+            if msg.get("role") == "system":
+                # 压缩摘要: 追加到 system prompt 后面
+                messages.append(msg)
+            else:
+                messages.append(msg)
         messages.append({"role": "user", "content": user_message})
 
         # 循环: LLM 可能连续调用多个工具, 直到它用 reply 收口或没工具调用
@@ -328,9 +369,8 @@ class MainAgent:
         )
         self.history.append({"role": "user", "content": user_message})
         self.history.append({"role": "assistant", "content": result.reply_text})
-        # 历史不要无限长, 留最近若干轮
-        if len(self.history) > 20:
-            self.history = self.history[-20:]
+        # 上下文压缩: 超过阈值时自动压缩历史
+        self._maybe_compress_history()
 
         return result
 
@@ -370,8 +410,7 @@ class MainAgent:
         )
         self.history.append({"role": "user", "content": user_message})
         self.history.append({"role": "assistant", "content": result.reply_text})
-        if len(self.history) > 20:
-            self.history = self.history[-20:]
+        self._maybe_compress_history()
         return result
 
     def _handle_tool(self, fn: str, args: dict, result: TurnResult, on_chunk=None) -> str:
