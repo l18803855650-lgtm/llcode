@@ -1,24 +1,29 @@
-"""主 Agent — 薄调度层。对应 PLAN §4。
+"""主 Agent — 薄调度层。对应 PLAN §4 / §7。
 
 它本身尽量无状态: 每次对话先召回记忆 → 理解意图 → 决策(自答/派子agent) → 收口 → 写记忆。
 
 决策通过 LLM 的 tool/function calling 实现:
 - reply(text):       直接回复你 (闲聊/问答/无需动手)
-- dispatch(agent, task): 把任务派给某个子 agent
+- dispatch(agent, task): 把单个任务派给某个子 agent
+- plan_tasks(tasks): 拆出复合任务的子任务计划(含分工+依赖), 走 DAG 执行
 - remember(fact):    记一条 L3 事实
 - set_project(name, brief): 切换/新建当前项目
 
-Phase 0: 单步调度 (一次 dispatch)。Phase 2 加并行/串行 DAG。
+两种分工模式 (PLAN §7.2):
+- auto:   主 agent 自动决定派谁, 直接执行
+- manual: 拆出计划后停下来让用户确认/调整, 再执行
 """
 from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Callable
 
 from openai import OpenAI
 from rich.console import Console
 from rich.panel import Panel
+from rich.prompt import Prompt
+from rich.table import Table
 
 from ..config import Config
 from ..memory import MemoryStore, SemanticFact
@@ -27,7 +32,9 @@ from ..agents import (
     AgentProfile,
     run_agent,
     available_profiles,
+    AgentRunResult,
 )
+from .dag import SubTask, TaskStatus, execute_plan
 
 console = Console()
 
@@ -71,6 +78,38 @@ TOOLS: list[dict[str, Any]] = [
                     },
                 },
                 "required": ["agent", "task", "reason"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "plan_tasks",
+            "description": "把复合任务拆成多个子任务, 每个子任务指定 agent 和依赖关系。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "tasks": {
+                        "type": "array",
+                        "description": "子任务列表",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "id": {"type": "string", "description": "唯一 id (如 t1, t2)"},
+                                "name": {"type": "string", "description": "任务名称"},
+                                "description": {"type": "string", "description": "给子 agent 的清晰任务描述"},
+                                "agent": {"type": "string", "description": "子 agent 名"},
+                                "depends_on": {"type": "array", "items": {"type": "string"}, "description": "前置任务 id"},
+                            },
+                            "required": ["id", "name", "description", "agent", "depends_on"],
+                        },
+                    },
+                    "reasoning": {
+                        "type": "string",
+                        "description": "为什么这样分工(给用户看)",
+                    },
+                },
+                "required": ["tasks", "reasoning"],
             },
         },
     },
@@ -125,12 +164,15 @@ SYSTEM_PROMPT_TEMPLATE = """你是 LLCode 的主 Agent — 一个调度员 + 记
 5. 子 agent 的 needs_explicit_prompt=true 时, 你给的 task 必须清晰、自包含。
 6. 失败可以再试(换更明确的 task)或换 agent; 实在不行就如实告诉用户。
 7. 用户表达的偏好、项目关键决策、重要事实 → 用 remember 记下来。
+8. 复合任务(多步) → 用 plan_tasks 拆成子任务列表, 不要一次只派一个。
 
 ## 当前记忆背景
 {memory}
 
 ## 工作方式
-- 收到用户消息后, 先想清楚: 这是要我(reply)还是要派活(dispatch)?
+- 收到用户消息后, 先想清楚: 这是要我(reply)还是要派活(dispatch/plan_tasks)?
+- 单任务 → dispatch 直接派
+- 复合任务(多步) → plan_tasks 拆计划, 系统会按 DAG 并行/串行执行
 - 派活后, 把子 agent 的产出用 reply 总结成用户能懂的话。
 - 同一条消息里你可以调用多个工具(比如先 remember 再 dispatch), 但 dispatch 同一时刻只派一个。
 """
@@ -145,6 +187,7 @@ class TurnResult:
     agent_result: Any = None  # AgentRunResult
     facts_remembered: list[SemanticFact] = field(default_factory=list)
     project_changed: tuple[str, str] | None = None  # (name, brief)
+    dag_result: Any = None  # ExecutionResult
 
 
 class MainAgent:
@@ -162,6 +205,7 @@ class MainAgent:
         self.profiles = available_profiles(detected)
         self.client = OpenAI(api_key=config.llm.api_key, base_url=config.llm.base_url)
         self.model = config.llm.model
+        self.mode = config.orchestrator.default_mode  # auto / manual
         # 简短对话历史 (本轮会话; 长期记忆走 MemoryStore)
         self.history: list[dict[str, Any]] = []
 
@@ -192,7 +236,7 @@ class MainAgent:
         messages.append({"role": "user", "content": user_message})
 
         # 循环: LLM 可能连续调用多个工具, 直到它用 reply 收口或没工具调用
-        max_iterations = 6
+        max_iterations = 8
         for _ in range(max_iterations):
             try:
                 resp = self.client.chat.completions.create(
@@ -284,6 +328,9 @@ class MainAgent:
             console.print(r.to_llm_text())
             return r.to_llm_text()
 
+        if fn == "plan_tasks":
+            return self._handle_plan_tasks(args, result, on_chunk)
+
         if fn == "remember":
             fact = SemanticFact(
                 subject=args.get("subject", "user"),
@@ -306,6 +353,104 @@ class MainAgent:
             return f"当前项目设为 {name}"
 
         return "未知工具"
+
+    def _handle_plan_tasks(self, args: dict, result: TurnResult, on_chunk=None) -> str:
+        """处理 plan_tasks: 拆计划 → (手动确认) → DAG 执行。"""
+        raw_tasks = args.get("tasks", [])
+        reasoning = args.get("reasoning", "")
+
+        # 转成 SubTask
+        tasks: list[SubTask] = []
+        for t in raw_tasks:
+            tasks.append(SubTask(
+                id=t["id"],
+                name=t["name"],
+                description=t["description"],
+                agent=t["agent"],
+                depends_on=t.get("depends_on", []),
+            ))
+
+        # 过滤掉不可用的 agent
+        tasks = [t for t in tasks if t.agent in self.profiles]
+        if not tasks:
+            return "错误: 所有子任务指定的 agent 都不可用"
+
+        # 显示计划
+        console.print(f"\n[cyan]分工理由:[/cyan] {reasoning}")
+        self._show_plan(tasks)
+
+        # 手动模式 → 让用户确认
+        if self.mode == "manual":
+            confirmed = self._confirm_plan(tasks)
+            if not confirmed:
+                return "用户取消了计划执行"
+
+        # DAG 执行
+        dag_result = execute_plan(
+            tasks,
+            lambda a, t, c: run_agent(a, t, timeout=self._agent_timeout(a), on_chunk=on_chunk),
+            max_concurrency=self.config.orchestrator.max_concurrency,
+        )
+        result.dag_result = dag_result
+        return dag_result.all_outputs_text()
+
+    def _show_plan(self, tasks: list[SubTask]) -> None:
+        """在终端显示任务计划表。"""
+        table = Table(title="任务分配计划", show_header=True, header_style="bold cyan")
+        table.add_column("ID", style="dim")
+        table.add_column("任务", style="white")
+        table.add_column("Agent", style="green")
+        table.add_column("依赖", style="yellow")
+        table.add_column("模式", style="magenta")
+
+        for t in tasks:
+            deps = ",".join(t.depends_on) if t.depends_on else "无"
+            mode = "串行" if t.depends_on else "并行"
+            table.add_row(t.id, t.name, t.agent, deps, mode)
+        console.print(table)
+
+    def _confirm_plan(self, tasks: list[SubTask]) -> bool:
+        """手动模式下让用户确认/调整计划。返回是否继续执行。"""
+        console.print("\n[yellow]手动模式: 请确认任务分配。输入:[/yellow]")
+        console.print("  [green]y[/green] 或回车 → 确认执行")
+        console.print("  [red]n[/red] → 取消")
+        console.print("  [dim]edit [任务号] [新agent] → 修改某个任务的 agent[/dim]")
+        try:
+            inp = Prompt.ask("[bold]确认?[/bold]", default="y").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            inp = "y"
+
+        if inp == "n":
+            console.print("[yellow]已取消[/yellow]")
+            return False
+
+        # 编辑模式
+        if inp.startswith("edit"):
+            return self._edit_plan(tasks, inp)
+
+        return True
+
+    def _edit_plan(self, tasks: list[SubTask], inp: str) -> bool:
+        """编辑计划中的某个任务分配。"""
+        parts = inp.split(maxsplit=2)
+        if len(parts) < 3:
+            console.print("[yellow]格式: edit [任务号] [新agent][/yellow]")
+            return self._confirm_plan(tasks)  # 重新确认
+        try:
+            idx = int(parts[1]) - 1
+            new_agent = parts[2]
+            if not (0 <= idx < len(tasks)):
+                console.print("[yellow]无效的任务号[/yellow]")
+                return self._confirm_plan(tasks)
+            if new_agent not in self.profiles:
+                console.print(f"[yellow]agent {new_agent} 不可用[/yellow]")
+                return self._confirm_plan(tasks)
+            tasks[idx].agent = new_agent
+            console.print(f"[green]已更新: 任务 {idx+1} → {new_agent}[/green]")
+            return self._confirm_plan(tasks)  # 重新确认
+        except (ValueError, IndexError):
+            console.print("[yellow]无效的编辑格式[/yellow]")
+            return self._confirm_plan(tasks)
 
     def _agent_timeout(self, agent: str) -> int:
         ac = self.config.agents.get(agent)

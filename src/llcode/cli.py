@@ -19,7 +19,7 @@ from rich.prompt import Prompt
 from .config import load_config, Config
 from .agents import detect_all, print_detection_table, save_detection
 from .memory import MemoryStore
-from .orchestrator import MainAgent
+from .orchestrator import MainAgent, SubTask, execute_plan, TaskStatus
 
 console = Console()
 
@@ -86,9 +86,9 @@ def main(argv: list[str] | None = None) -> int:
 
     console.print(
         f"\n[green]✓ 就绪。[/green] 当前项目: [bold]{memory.core.current_project}[/bold]"
-        f"  模型: {cfg.llm.model}"
+        f"  模型: {cfg.llm.model}  模式: [bold]{agent.mode}[/bold]"
     )
-    console.print("[dim]输入消息与主 agent 对话; 输入 /memory 查看记忆; /quit 退出。[/dim]\n")
+    console.print("[dim]输入消息与主 agent 对话; /memory 查看记忆; /mode 切换模式; /plan 测试DAG; /quit 退出。[/dim]\n")
 
     # 5. 单次模式
     if args.message:
@@ -119,6 +119,16 @@ def main(argv: list[str] | None = None) -> int:
         if user_input == "/agents":
             print_detection_table(detected)
             continue
+        if user_input == "/mode":
+            console.print(f"当前模式: [bold]{agent.mode}[/bold]")
+            new_mode = Prompt.ask("切换为 (auto/manual)", default=agent.mode)
+            if new_mode in ("auto", "manual"):
+                agent.mode = new_mode
+                console.print(f"[green]已切换为 {new_mode} 模式[/green]")
+            continue
+        if user_input == "/plan":
+            _test_dag_plan(memory)
+            continue
 
         agent.chat(user_input)
         console.print()
@@ -142,6 +152,30 @@ def _show_memory(memory: MemoryStore) -> None:
         console.print(f"\n[dim]L2 情景记忆: 共 {len(events)} 条事件 (最近 5 条)[/dim]")
         for e in events[-5:]:
             console.print(f"  [{e.timestamp[:16]}] {e.action[:60]} → {e.result[:40]}")
+
+
+def _test_dag_plan(memory: MemoryStore) -> None:
+    """测试 DAG 执行(不依赖 LLM, 用 mock runner)。"""
+    from .agents import AgentRunResult
+    import time
+
+    console.print("\n[bold]DAG 执行测试(模拟)[/bold]")
+    tasks = [
+        SubTask("t1", "架构设计", "设计系统架构", "claude", []),
+        SubTask("t2", "后端实现", "实现后端 API", "codex", ["t1"]),
+        SubTask("t3", "前端实现", "实现前端 UI", "antigravity", ["t1"]),
+        SubTask("t4", "集成测试", "前后端集成", "claude", ["t2", "t3"]),
+    ]
+
+    order: list[str] = []
+    def mock_runner(agent: str, task: str, ctx: str | None) -> AgentRunResult:
+        time.sleep(0.1)
+        order.append(agent)
+        return AgentRunResult(agent=agent, success=True, summary=f"{agent} 完成")
+
+    result = execute_plan(tasks, mock_runner, max_concurrency=2)
+    console.print(f"\n[green]执行完成: {result.summary}[/green]")
+    console.print(f"执行顺序: {' → '.join(order)}")
 
 
 if __name__ == "__main__":
