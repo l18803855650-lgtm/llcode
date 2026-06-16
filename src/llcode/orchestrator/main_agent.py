@@ -25,7 +25,7 @@ from rich.panel import Panel
 from rich.prompt import Prompt
 from rich.table import Table
 
-from ..config import Config, is_real_llm_api_key
+from ..config import Config, LLMProvider, is_real_llm_api_key
 from ..memory import MemoryStore, SemanticFact
 from ..agents import (
     AgentInfo,
@@ -200,26 +200,31 @@ class MainAgent:
         self.memory = memory
         self.detected = detected
         self.profiles = available_profiles(detected)
-        self.model = config.llm.model
         self.mode = config.orchestrator.default_mode  # auto / manual
         # 简短对话历史 (本轮会话; 长期记忆走 MemoryStore)
         self.history: list[dict[str, Any]] = []
         self.backend = self._select_backend()
         self.client: OpenAI | None = None
+        self.model: str = ""
         if self.backend == "llm":
-            self.client = OpenAI(api_key=config.llm.api_key, base_url=config.llm.base_url)
+            provider = config.active_provider()
+            assert provider is not None, "active_provider() returned None but backend is llm"
+            self.model = provider.model
+            self.client = OpenAI(api_key=provider.api_key, base_url=provider.base_url)
         elif not self.backend:
             raise ValueError(
-                "未配置可用主 Agent。请配置 llm.api_key, 或安装可非交互运行的本地 codex。"
+                "未配置可用主 Agent。请配置 llm.api_key 或添加 LLM 提供商 (llcode models add), "
+                "或安装可非交互运行的本地 codex。"
             )
 
     def _select_backend(self) -> str:
         requested = (self.config.orchestrator.main_backend or "auto").lower()
+        has_llm = self.config.active_provider() is not None
         if requested == "llm":
-            return "llm" if is_real_llm_api_key(self.config.llm.api_key) else ""
+            return "llm" if has_llm else ""
         if requested == "codex":
             return "codex" if self._local_main_agent_ready() else ""
-        if is_real_llm_api_key(self.config.llm.api_key):
+        if has_llm:
             return "llm"
         return "codex" if self._local_main_agent_ready() else ""
 

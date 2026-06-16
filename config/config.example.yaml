@@ -1,12 +1,32 @@
 # LLCode 配置模板
 # 复制为 local.yaml 并填入真实值 (local.yaml 不入 git)
 
-# 主 agent 大脑使用的 LLM
+# ── 主 agent 大脑使用的 LLM (旧式, 向后兼容) ──
 llm:
   # OpenAI 兼容接口 (支持 OpenAI / 智谱 / DeepSeek / OpenRouter 等)
   api_key: "sk-xxxxxxxxxxxxxxxxxxxxxxxx"
   base_url: "https://api.openai.com/v1"   # 智谱: https://open.bigmodel.cn/api/paas/v4
   model: "gpt-4o-mini"                     # 智谱: glm-4-flash / glm-4-plus
+
+# ── 多 LLM 提供商 (v0.3 新增, 优先于旧式 llm 字段) ──
+# 使用 llcode models add 添加, 或直接在此填写。
+# orchestrator.main_provider 指定用哪个; 留空则自动选第一个有真实 key 的。
+providers: {}
+  # deepseek:
+  #   base_url: "https://api.deepseek.com/v1"
+  #   api_key: "sk-xxx"
+  #   model: "deepseek-chat"
+  #   max_tokens: 64000
+  # openai:
+  #   base_url: "https://api.openai.com/v1"
+  #   api_key: "sk-xxx"
+  #   model: "gpt-4o"
+  #   max_tokens: 128000
+  # zhipu:
+  #   base_url: "https://open.bigmodel.cn/api/paas/v4"
+  #   api_key: "xxx.xxx"
+  #   model: "glm-4-plus"
+  #   max_tokens: 128000
 
 # 子 agent 调用方式 (留空则自动检测)
 agents:
@@ -32,6 +52,8 @@ agents:
 memory:
   root: "./data/memory"      # 记忆根目录
   recall_top_k: 8            # 召回时取最相似的几条
+  context_max_messages: 20   # 对话历史最大条数 (超过则压缩)
+  context_compress_threshold: 16000  # token 数阈值 (超过则自动压缩)
 
 # 运行追踪
 runtime:
@@ -65,3 +87,4 @@ orchestrator:
   default_mode: "auto"       # auto(自动分工) | manual(手动指派)
   main_backend: "auto"       # auto = 真实 llm.api_key 优先, 否则用本地 codex
   main_local_agent: "codex"  # 当前仅建议 codex; zcode 暂按 desktop-only 处理
+  main_provider: ""          # 指定使用哪个提供商 (空=自动选择第一个有真实key的)

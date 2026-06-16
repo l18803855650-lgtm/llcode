@@ -2,6 +2,9 @@
 
 优先级: 环境变量 > config/local.yaml > config/config.example.yaml 默认值。
 local.yaml 不入 git, 用来放 secrets。
+
+v0.3 新增: 多 LLM 提供商支持。每个提供商有 name/base_url/api_key/model/max_tokens。
+主 Agent 选择哪个提供商由 orchestrator.main_provider 决定。
 """
 from __future__ import annotations
 
@@ -16,12 +19,35 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 CONFIG_DIR = PROJECT_ROOT / "config"
 
 
+# ── 单个 LLM 提供商 ──────────────────────────────────────
+
+@dataclass
+class LLMProvider:
+    """一个 LLM 提供商的配置。"""
+    name: str = "default"
+    base_url: str = "https://api.openai.com/v1"
+    api_key: str = ""
+    model: str = "gpt-4o-mini"
+    max_tokens: int = 128000  # 上下文窗口大小
+    # 连接测试结果 (不持久化)
+    _connected: bool | None = None
+    _test_error: str = ""
+
+    @property
+    def is_real_key(self) -> bool:
+        return is_real_llm_api_key(self.api_key)
+
+
+# ── 旧式单 LLM 配置 (向后兼容) ──────────────────────────
+
 @dataclass
 class LLMConfig:
     api_key: str = ""
     base_url: str = "https://api.openai.com/v1"
     model: str = "gpt-4o-mini"
 
+
+# ── 子 Agent 命令配置 ────────────────────────────────────
 
 @dataclass
 class AgentCommandConfig:
@@ -32,11 +58,18 @@ class AgentCommandConfig:
     extra: dict[str, Any] = field(default_factory=dict)
 
 
+# ── 记忆配置 ──────────────────────────────────────────────
+
 @dataclass
 class MemoryConfig:
     root: str = "./data/memory"
     recall_top_k: int = 8
+    # v0.3: 压缩阈值
+    context_max_messages: int = 20  # 对话历史最大条数 (超过则压缩)
+    context_compress_threshold: int = 16000  # token 数阈值 (超过则压缩)
 
+
+# ── 编排配置 ──────────────────────────────────────────────
 
 @dataclass
 class OrchestratorConfig:
@@ -44,13 +77,19 @@ class OrchestratorConfig:
     default_mode: str = "auto"  # auto | manual
     main_backend: str = "auto"  # auto | llm | codex
     main_local_agent: str = "codex"
+    # v0.3: 指定用哪个提供商 (空=第一个有真实key的)
+    main_provider: str = ""  # e.g. "deepseek", "openai", "zhipu"
 
+
+# ── 运行时配置 ────────────────────────────────────────────
 
 @dataclass
 class RuntimeConfig:
     runs_root: str = "./data/runs"
     project_root: str = "./data/memory/projects"
 
+
+# ── 飞书配置 ──────────────────────────────────────────────
 
 @dataclass
 class FeishuConfig:
@@ -66,6 +105,8 @@ class FeishuConfig:
     scopes: list[str] = field(default_factory=list)
 
 
+# ── UI 配置 ───────────────────────────────────────────────
+
 @dataclass
 class UiConfig:
     host: str = "127.0.0.1"
@@ -73,9 +114,12 @@ class UiConfig:
     open_browser: bool = True
 
 
+# ── 顶层配置 ──────────────────────────────────────────────
+
 @dataclass
 class Config:
     llm: LLMConfig = field(default_factory=LLMConfig)
+    providers: dict[str, LLMProvider] = field(default_factory=dict)
     agents: dict[str, AgentCommandConfig] = field(default_factory=dict)
     memory: MemoryConfig = field(default_factory=MemoryConfig)
     orchestrator: OrchestratorConfig = field(default_factory=OrchestratorConfig)
@@ -91,6 +135,35 @@ class Config:
             p = PROJECT_ROOT / p
         return p
 
+    def active_provider(self) -> LLMProvider | None:
+        """返回当前应该使用的 LLM 提供商。
+
+        逻辑:
+        1. orchestrator.main_provider 指定了 → 用它
+        2. 否则 → 找第一个有真实 api_key 的提供商
+        3. 都没有 → 返回 None (走本地 codex 兜底)
+        """
+        name = self.orchestrator.main_provider
+        if name and name in self.providers:
+            p = self.providers[name]
+            if p.is_real_key:
+                return p
+        # 未指定 → 按顺序找第一个有真实 key 的
+        for p in self.providers.values():
+            if p.is_real_key:
+                return p
+        # 旧式 llm 字段兜底
+        if is_real_llm_api_key(self.llm.api_key):
+            return LLMProvider(
+                name="default",
+                base_url=self.llm.base_url,
+                api_key=self.llm.api_key,
+                model=self.llm.model,
+            )
+        return None
+
+
+# ── YAML 加载 ──────────────────────────────────────────────
 
 def _load_yaml(path: Path) -> dict[str, Any]:
     if not path.exists():
@@ -125,10 +198,12 @@ def load_config(explicit_path: str | None = None) -> Config:
     else:
         base = _load_yaml(CONFIG_DIR / "config.example.yaml")
         local = _load_yaml(CONFIG_DIR / "local.yaml")
-        merged = {**base, **local}  # local 顶层覆盖
+        # 深合并: local 的 providers 列表追加到 base 的
+        merged = _deep_merge(base, local)
 
     cfg = Config(raw=merged)
 
+    # ── 旧式 llm 字段 (向后兼容) ──
     llm = merged.get("llm", {})
     cfg.llm = LLMConfig(
         api_key=os.environ.get("LLCODE_LLM_API_KEY", llm.get("api_key", "")),
@@ -136,6 +211,20 @@ def load_config(explicit_path: str | None = None) -> Config:
         model=os.environ.get("LLCODE_LLM_MODEL", llm.get("model", cfg.llm.model)),
     )
 
+    # ── 新式 providers 字段 ──
+    providers_raw = merged.get("providers") or {}
+    for name, pdata in providers_raw.items():
+        if not isinstance(pdata, dict):
+            continue
+        cfg.providers[name] = LLMProvider(
+            name=name,
+            base_url=pdata.get("base_url", "https://api.openai.com/v1"),
+            api_key=pdata.get("api_key", ""),
+            model=pdata.get("model", "gpt-4o-mini"),
+            max_tokens=int(pdata.get("max_tokens", pdata.get("context_length", 128000))),
+        )
+
+    # ── Agent 命令 ──
     for name, ac in (merged.get("agents") or {}).items():
         if not isinstance(ac, dict):
             continue
@@ -148,26 +237,33 @@ def load_config(explicit_path: str | None = None) -> Config:
             extra=extra,
         )
 
+    # ── 记忆 ──
     mem = merged.get("memory", {})
     cfg.memory = MemoryConfig(
         root=mem.get("root", cfg.memory.root),
         recall_top_k=int(mem.get("recall_top_k", cfg.memory.recall_top_k)),
+        context_max_messages=int(mem.get("context_max_messages", cfg.memory.context_max_messages)),
+        context_compress_threshold=int(mem.get("context_compress_threshold", cfg.memory.context_compress_threshold)),
     )
 
+    # ── 编排 ──
     orch = merged.get("orchestrator", {})
     cfg.orchestrator = OrchestratorConfig(
         max_concurrency=int(orch.get("max_concurrency", cfg.orchestrator.max_concurrency)),
         default_mode=orch.get("default_mode", cfg.orchestrator.default_mode),
         main_backend=orch.get("main_backend", cfg.orchestrator.main_backend),
         main_local_agent=orch.get("main_local_agent", cfg.orchestrator.main_local_agent),
+        main_provider=orch.get("main_provider", cfg.orchestrator.main_provider),
     )
 
+    # ── 运行时 ──
     runtime = merged.get("runtime", {})
     cfg.runtime = RuntimeConfig(
         runs_root=runtime.get("runs_root", cfg.runtime.runs_root),
         project_root=runtime.get("project_root", cfg.runtime.project_root),
     )
 
+    # ── 飞书 ──
     feishu = merged.get("feishu", {})
     scopes = feishu.get("scopes", cfg.feishu.scopes)
     cfg.feishu = FeishuConfig(
@@ -186,6 +282,7 @@ def load_config(explicit_path: str | None = None) -> Config:
         scopes=list(scopes) if isinstance(scopes, list) else [],
     )
 
+    # ── UI ──
     ui = merged.get("ui", {})
     cfg.ui = UiConfig(
         host=ui.get("host", cfg.ui.host),
@@ -194,3 +291,61 @@ def load_config(explicit_path: str | None = None) -> Config:
     )
 
     return cfg
+
+
+def _deep_merge(base: dict, override: dict) -> dict:
+    """深合并: override 的顶层 key 覆盖 base; providers 字段合并追加。"""
+    result = dict(base)
+    for key, val in override.items():
+        if key == "providers" and isinstance(val, dict) and isinstance(result.get("providers"), dict):
+            # providers: merge (override 覆盖同名, 新增新名)
+            result["providers"] = {**result.get("providers", {}), **val}
+        elif isinstance(val, dict) and isinstance(result.get(key), dict) and key != "providers":
+            # 其他 dict: 递归合并
+            result[key] = {**result[key], **val}
+        else:
+            result[key] = val
+    return result
+
+
+# ── LLM 连接测试 ──────────────────────────────────────────
+
+def test_llm_connection(provider: LLMProvider) -> tuple[bool, str]:
+    """测试 LLM 提供商连接。发送一个最小请求, 返回 (成功, 消息)。"""
+    if not provider.is_real_key:
+        return False, f"[{provider.name}] api_key 为空或占位符"
+
+    try:
+        from openai import OpenAI
+        client = OpenAI(api_key=provider.api_key, base_url=provider.base_url)
+        resp = client.chat.completions.create(
+            model=provider.model,
+            messages=[{"role": "user", "content": "ping"}],
+            max_tokens=5,
+            temperature=0,
+        )
+        text = resp.choices[0].message.content or ""
+        return True, f"[{provider.name}] ✅ 连接成功 (model={provider.model}, reply={text[:50]})"
+    except Exception as e:
+        return False, f"[{provider.name}] ❌ 连接失败: {e}"
+
+
+def save_provider_to_config(provider: LLMProvider, config_path: str | None = None) -> Path:
+    """把一个提供商写入 config/local.yaml (追加或覆盖)。"""
+    target = Path(config_path) if config_path else CONFIG_DIR / "local.yaml"
+    if not target.is_absolute():
+        target = PROJECT_ROOT / target
+
+    existing = _load_yaml(target)
+    providers = existing.get("providers") or {}
+    providers[provider.name] = {
+        "base_url": provider.base_url,
+        "api_key": provider.api_key,
+        "model": provider.model,
+        "max_tokens": provider.max_tokens,
+    }
+    existing["providers"] = providers
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(yaml.safe_dump(existing, allow_unicode=True, sort_keys=False), encoding="utf-8")
+    return target
