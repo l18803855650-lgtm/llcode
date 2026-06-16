@@ -56,7 +56,11 @@ def _truncate(text: str, limit: int = 3600) -> str:
 
 
 class FeishuBridge:
-    """Owns one Feishu long-connection channel and routes messages to LLCode."""
+    """Owns one Feishu long-connection channel and routes messages to LLCode.
+
+    v0.3: 持久化 MainAgent — 守护进程模式下同一个 MainAgent 实例
+    负责所有飞书消息, 保持对话历史不丢失。
+    """
 
     def __init__(
         self,
@@ -77,6 +81,9 @@ class FeishuBridge:
         # 媒体下载目录
         self._media_dir = Path(config.memory.root).parent / MEDIA_DOWNLOAD_DIR
         self._media_dir.mkdir(parents=True, exist_ok=True)
+        # 持久化 MainAgent (守护进程模式下复用同一实例, 保持对话历史)
+        self._agent: MainAgent | None = None
+        self._agent_memory: MemoryStore | None = None
 
     @property
     def configured(self) -> bool:
@@ -317,28 +324,43 @@ class FeishuBridge:
             return None
 
     def _handle_text(self, text: str) -> str:
-        memory = self.memory_factory(self.config.feishu.project or "llcode")
+        """处理文本消息, 使用持久化 MainAgent 保持对话历史。"""
+        # 获取或创建持久化 MainAgent
+        agent = self._get_or_create_agent()
+        if agent is None:
+            return "LLCode 收到了，但主 Agent 还没准备好"
+
+        result = agent.chat(text)
+        return _truncate(result.reply_text or "(LLCode 没有生成回复)")
+
+    def _get_or_create_agent(self) -> MainAgent | None:
+        """获取或创建持久化 MainAgent。
+
+        守护进程模式下, 同一个 MainAgent 实例处理所有消息,
+        保持 self.history 不丢失, 支持上下文压缩。
+        """
+        if self._agent is not None:
+            return self._agent
+
+        memory = self._agent_memory or self.memory_factory(self.config.feishu.project or "llcode")
+        self._agent_memory = memory
         detected = detect_all()
         save_detection(detected, self.detection_path)
-        if self.config.feishu.mode in ("plan", "build"):
-            return (
-                "收到。当前 UI/飞书通道先默认走主 Agent chat；"
-                f"你发来的任务是: {text}"
-            )
+
         try:
-            agent = MainAgent(self.config, memory, detected)
+            self._agent = MainAgent(self.config, memory, detected)
+            return self._agent
         except Exception as e:  # noqa: BLE001
             memory.add_episodic(
                 project=memory.core.current_project,
-                user_message=text,
+                user_message="",
                 agents=["feishu"],
-                action="Feishu message received",
+                action="MainAgent initialization",
                 result=f"MainAgent unavailable: {e}",
                 success=False,
             )
-            return f"LLCode 收到了，但主 Agent 还没准备好: {e}"
-        result = agent.chat(text)
-        return _truncate(result.reply_text or "(LLCode 没有生成回复)")
+            logger.warning(f"MainAgent 初始化失败: {e}")
+            return None
 
     async def _send_reply(self, chat_id: str, message_id: str, reply: str) -> None:
         """发送文本回复。"""

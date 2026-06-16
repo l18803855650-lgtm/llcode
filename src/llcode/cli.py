@@ -17,6 +17,7 @@ from .config import (
     CONFIG_DIR, PROJECT_ROOT, Config, LLMProvider,
     is_real_llm_api_key, load_config, save_provider_to_config, test_llm_connection,
 )
+from .daemon import daemon_status, is_running, start_daemon, stop_daemon
 from .feishu import load_feishu_state
 from .memory import MemoryStore
 from .orchestrator import MainAgent, RunRecorder, SubTask, TaskStatus, execute_plan
@@ -468,30 +469,38 @@ def cmd_models_test(args: argparse.Namespace) -> int:
 
 def cmd_start(args: argparse.Namespace) -> int:
     """启动 LLCode 守护进程 (飞书桥 + Web UI)。"""
-    cfg = load_config(args.config)
-    console.print("[cyan]启动 LLCode 守护进程...[/cyan]")
-    console.print(f"[cyan]Web UI:[/cyan] http://{cfg.ui.host}:{cfg.ui.port}")
+    # 如果指定了 --foreground 或没有 --detach, 则前台运行
+    foreground = getattr(args, "foreground", False)
 
-    # 预检测 Agent
-    detected = detect_all()
-    save_detection(detected, cfg.memory_root_path.parent / "detection.json")
+    if foreground:
+        cfg = load_config(args.config)
+        console.print("[cyan]前台模式启动 LLCode...[/cyan]")
+        console.print(f"[cyan]Web UI:[/cyan] http://{cfg.ui.host}:{cfg.ui.port}")
 
-    # 显示活跃提供商
-    provider = cfg.active_provider()
-    if provider:
-        console.print(f"[green]LLM 提供商: {provider.name} ({provider.model})[/green]")
-    else:
-        console.print("[yellow]无 LLM 提供商，将使用本地 codex 兜底[/yellow]")
+        # 预检测 Agent
+        detected = detect_all()
+        save_detection(detected, cfg.memory_root_path.parent / "detection.json")
 
-    # 启动 UI (内含飞书桥)
-    run_ui(cfg, PROJECT_ROOT, config_path=args.config)
-    return 0
+        # 显示活跃提供商
+        provider = cfg.active_provider()
+        if provider:
+            console.print(f"[green]LLM 提供商: {provider.name} ({provider.model})[/green]")
+        else:
+            console.print("[yellow]无 LLM 提供商，将使用本地 codex 兜底[/yellow]")
+
+        # 启动 UI (内含飞书桥) — 前台阻塞运行
+        run_ui(cfg, PROJECT_ROOT, config_path=args.config)
+        return 0
+
+    # 后台守护进程模式
+    result = start_daemon(args.config)
+    return result
 
 
 def cmd_stop(args: argparse.Namespace) -> int:
     """停止 LLCode 守护进程。"""
-    console.print("[yellow]llcode stop 尚未实现 — 当前 llcode start 是前台运行的，Ctrl+C 即可停止[/yellow]")
-    return 0
+    result = stop_daemon()
+    return result
 
 
 def cmd_status(args: argparse.Namespace) -> int:
@@ -500,6 +509,15 @@ def cmd_status(args: argparse.Namespace) -> int:
     detected = detect_all()
 
     console.print(Panel("LLCode 状态", border_style="cyan"))
+
+    # 守护进程状态
+    dstatus = daemon_status()
+    if dstatus["running"]:
+        console.print(f"[green]守护进程: 运行中 (PID: {dstatus['pid']})[/green]")
+        console.print(f"  日志: {dstatus['log_file']}")
+    else:
+        console.print("[yellow]守护进程: 未运行[/yellow]")
+        console.print("  使用 [bold]llcode start[/bold] 启动")
 
     # 提供商
     provider = cfg.active_provider()
@@ -610,6 +628,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     # ── start ──
     p_start = sub.add_parser("start", help="启动 LLCode 守护进程 (飞书桥 + Web UI)")
+    p_start.add_argument("--foreground", "-f", action="store_true", help="前台运行 (不 fork 后台进程)")
     p_start.set_defaults(func=cmd_start)
 
     # ── stop ──
