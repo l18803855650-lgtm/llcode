@@ -42,6 +42,11 @@ class SubTask:
     error: str = ""
     start_time: float = 0.0
     end_time: float = 0.0
+    # v0.3: 重试 + 换 Agent
+    max_retries: int = 1  # 最大重试次数 (含首次, 1=不重试)
+    fallback_agent: str = ""  # 重试全部失败后换这个 agent (空=不换)
+    retry_count: int = 0  # 已重试次数
+    tried_agents: list[str] = field(default_factory=list)  # 已尝试的 agent 列表
 
     @property
     def elapsed(self) -> float:
@@ -147,7 +152,11 @@ def execute_plan(
     runner(agent, task_desc, context) -> AgentRunResult
       由调用方提供, 内部调 llcode.agents.run_agent 并把上游摘要当 context 传入。
     context: 上游依赖任务的产出摘要 (子 agent 通讯, PLAN §7.4)。
-    on_event: 可选事件回调 (started/completed/failed/skipped), 用于实时面板。
+    on_event: 可选事件回调 (started/completed/failed/skipped/retrying/fallback), 用于实时面板。
+
+    v0.3: 支持失败重试 + 换 Agent:
+      - 失败后自动重试 (max_retries 次)
+      - 重试仍失败且有 fallback_agent → 换 agent 再试一次
     """
     if _detect_cycle(tasks):
         raise ValueError("子任务存在循环依赖")
@@ -208,7 +217,13 @@ def _run_one(
     failed: set[str],
     on_event: EventListener | None,
 ) -> None:
-    """执行单个子任务 (含依赖失败跳过 + 上游摘要注入)。"""
+    """执行单个子任务 (含依赖失败跳过 + 上游摘要注入 + 重试 + 换 Agent)。
+
+    v0.3 重试逻辑:
+    1. 首次失败 → 如果 retry_count < max_retries-1 → 重试同一 agent
+    2. 重试仍失败且有 fallback_agent → 换 agent 再试
+    3. 都失败 → 标记 FAILED
+    """
     # 依赖失败 -> 跳过
     failed_dep = next((d for d in task.depends_on if d in failed), None)
     if failed_dep:
@@ -227,32 +242,66 @@ def _run_one(
             context_parts.append(f"[上游 {dep.name} 的产出]\n{dep.result.summary[:600]}")
     context = "\n\n".join(context_parts) if context_parts else None
 
-    task.status = TaskStatus.RUNNING
-    task.start_time = time.time()
-    if on_event:
-        on_event("started", task)
-    console.print(f"  [blue][RUN] agent={task.agent} {task.name}...[/blue]")
+    # 当前 agent (可能被换掉)
+    current_agent = task.agent
+    task.tried_agents.append(current_agent)
+    max_attempts = task.max_retries + (1 if task.fallback_agent else 0)
 
-    try:
-        result = runner(task.agent, task.description, context)
-        task.result = result
-        if result.success:
-            task.status = TaskStatus.COMPLETED
-            task.end_time = time.time()
-            if on_event:
-                on_event("completed", task)
-            console.print(f"  [green][OK] agent={task.agent} {task.name} - 完成 ({task.elapsed:.1f}s)[/green]")
+    for attempt in range(max_attempts):
+        task.status = TaskStatus.RUNNING
+        task.start_time = time.time()
+        if on_event:
+            on_event("started", task)
+
+        if attempt == 0:
+            console.print(f"  [blue][RUN] agent={current_agent} {task.name}...[/blue]")
         else:
-            task.status = TaskStatus.FAILED
-            task.error = result.error or "未返回有效内容"
+            console.print(f"  [blue][RETRY {attempt}] agent={current_agent} {task.name}...[/blue]")
+
+        try:
+            result = runner(current_agent, task.description, context)
+            task.result = result
+            if result.success:
+                task.status = TaskStatus.COMPLETED
+                task.agent = current_agent  # 记录最终成功的 agent
+                task.end_time = time.time()
+                if on_event:
+                    on_event("completed", task)
+                console.print(f"  [green][OK] agent={current_agent} {task.name} - 完成 ({task.elapsed:.1f}s)[/green]")
+                return
+            else:
+                task.error = result.error or "未返回有效内容"
+                task.end_time = time.time()
+        except Exception as e:  # noqa: BLE001
+            task.error = f"执行异常: {e}"
             task.end_time = time.time()
-            if on_event:
-                on_event("failed", task)
-            console.print(f"  [red][FAIL] agent={task.agent} {task.name} - 失败: {task.error[:80]}[/red]")
-    except Exception as e:  # noqa: BLE001
-        task.status = TaskStatus.FAILED
-        task.error = f"执行异常: {e}"
-        task.end_time = time.time()
+
+        # 失败处理
+        task.retry_count = attempt + 1
         if on_event:
             on_event("failed", task)
-        console.print(f"  [red][FAIL] agent={task.agent} {task.name} - 异常: {e}[/red]")
+
+        # 还能重试同一 agent?
+        if attempt < task.max_retries - 1:
+            console.print(f"  [yellow][RETRY] agent={current_agent} {task.name} - 失败, 将重试 ({attempt+1}/{task.max_retries-1})[/yellow]")
+            if on_event:
+                on_event("retrying", task)
+            continue
+
+        # 同一 agent 重试耗尽, 尝试 fallback_agent
+        if task.fallback_agent and task.fallback_agent not in task.tried_agents:
+            console.print(f"  [magenta][FALLBACK] {current_agent} → {task.fallback_agent} {task.name}[/magenta]")
+            if on_event:
+                on_event("fallback", task)
+            current_agent = task.fallback_agent
+            task.tried_agents.append(current_agent)
+            continue
+
+        # 所有尝试都失败
+        break
+
+    # 最终失败
+    task.status = TaskStatus.FAILED
+    console.print(f"  [red][FAIL] agent={current_agent} {task.name} - 失败: {task.error[:80]}[/red]")
+    if on_event:
+        on_event("failed", task)

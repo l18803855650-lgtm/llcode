@@ -104,6 +104,8 @@ TOOLS: list[dict[str, Any]] = [
                                 "description": {"type": "string", "description": "给子 agent 的清晰任务描述"},
                                 "agent": {"type": "string", "description": "子 agent 名"},
                                 "depends_on": {"type": "array", "items": {"type": "string"}, "description": "前置任务 id"},
+                                "max_retries": {"type": "integer", "description": "最大重试次数(含首次, 1=不重试, 默认1)", "default": 1},
+                                "fallback_agent": {"type": "string", "description": "重试全部失败后换这个 agent (空=不换)", "default": ""},
                             },
                             "required": ["id", "name", "description", "agent", "depends_on"],
                         },
@@ -475,6 +477,8 @@ class MainAgent:
                 description=t["description"],
                 agent=t["agent"],
                 depends_on=t.get("depends_on", []),
+                max_retries=t.get("max_retries", 1),
+                fallback_agent=t.get("fallback_agent", ""),
             ))
 
         # 过滤掉不可用的 agent
@@ -512,12 +516,14 @@ class MainAgent:
         table.add_column("任务", style="white")
         table.add_column("Agent", style="green")
         table.add_column("依赖", style="yellow")
-        table.add_column("模式", style="magenta")
+        table.add_column("重试", style="magenta")
+        table.add_column("备选", style="dim")
 
         for t in tasks:
             deps = ",".join(t.depends_on) if t.depends_on else "无"
-            mode = "串行" if t.depends_on else "并行"
-            table.add_row(t.id, t.name, t.agent, deps, mode)
+            retry_str = str(t.max_retries) if t.max_retries > 1 else "-"
+            fallback = t.fallback_agent or "-"
+            table.add_row(t.id, t.name, t.agent, deps, retry_str, fallback)
         console.print(table)
 
     def _confirm_plan(self, tasks: list[SubTask]) -> bool:
