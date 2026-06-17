@@ -40,6 +40,7 @@ from ..agents import (
 )
 from .dag import SubTask, TaskStatus, execute_plan
 from .planner import PlanRefinement, refine_plan, suggest_fallback_agent, validate_plan_rules
+from .approval import ApprovalPolicy
 
 console = Console()
 logger = logging.getLogger(__name__)
@@ -239,6 +240,7 @@ class MainAgent:
         self.history: list[dict[str, Any]] = []
         self._last_user_message: str = ""  # 最近一条用户消息 (供 refine_plan 用)
         self._procedure_store: ProcedureStore | None = None  # L4 程序记忆 (懒加载)
+        self.approval = ApprovalPolicy(mode=config.orchestrator.approval_mode)
         self.backend = self._select_backend()
         self.client: OpenAI | None = None
         self.model: str = ""
@@ -751,5 +753,16 @@ class MainAgent:
         return adapter_for(agent, command_template=command, timeout=self._agent_timeout(agent))
 
     def _run_configured_agent(self, agent: str, task: str, on_chunk=None) -> AgentRunResult:
+        # 权限审批
+        if self.approval.needs_approval(agent, task):
+            decision = self.approval.prompt_approval(agent, task)
+            if decision.action == "deny":
+                console.print(f"[red]✗ 用户拒绝: {agent} ← {task[:80]}[/red]")
+                return AgentRunResult(
+                    agent=agent,
+                    success=False,
+                    summary="",
+                    error=f"用户拒绝执行: {decision.reason}",
+                )
         adapter = self._configured_adapter_for(agent)
         return run_adapter(adapter, task, on_chunk=on_chunk)

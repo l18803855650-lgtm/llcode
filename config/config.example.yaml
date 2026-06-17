@@ -89,3 +89,4 @@ orchestrator:
   main_local_agent: "codex"  # 当前仅建议 codex; zcode 暂按 desktop-only 处理
   main_provider: ""          # 指定使用哪个提供商 (空=自动选择第一个有真实key的)
   planning_mode: "refine"    # refine=两阶段优化(默认) | raw=不优化直接执行
+  approval_mode: "auto"      # auto=读放行写审批 | on_write=修改就审批 | always=步步审批

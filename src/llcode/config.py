@@ -81,6 +81,8 @@ class OrchestratorConfig:
     main_provider: str = ""  # e.g. "deepseek", "openai", "zhipu"
     # v0.4: 任务拆解优化模式 (refine=两阶段优化, raw=不优化直接执行)
     planning_mode: str = "refine"  # refine | raw
+    # v0.5: 权限审批模式 (auto=读放行写审批 | on_write=修改就审批 | always=步步审批)
+    approval_mode: str = "auto"  # auto | on_write | always
 
 
 # ── 运行时配置 ────────────────────────────────────────────
@@ -257,6 +259,7 @@ def load_config(explicit_path: str | None = None) -> Config:
         main_local_agent=orch.get("main_local_agent", cfg.orchestrator.main_local_agent),
         main_provider=orch.get("main_provider", cfg.orchestrator.main_provider),
         planning_mode=orch.get("planning_mode", cfg.orchestrator.planning_mode),
+        approval_mode=orch.get("approval_mode", cfg.orchestrator.approval_mode),
     )
 
     # ── 运行时 ──
