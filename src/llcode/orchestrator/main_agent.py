@@ -29,6 +29,7 @@ from rich.table import Table
 from ..config import Config, LLMProvider, is_real_llm_api_key
 from ..context_compress import compress_history, count_tokens
 from ..memory import MemoryStore, SemanticFact
+from ..memory.procedure import Procedure, ProcedureStore
 from ..agents import (
     AgentInfo,
     AgentProfile,
@@ -155,6 +156,21 @@ def _build_tools(agent_names: list[str]) -> list[dict[str, Any]]:
                 },
             },
         },
+        {
+            "type": "function",
+            "function": {
+                "name": "run_procedure",
+                "description": "执行一个已保存的可复用流程(L4程序记忆)。如果你觉得用户请求匹配了某个已有流程, 就用这个执行。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string", "description": "流程名称 (如 '部署 FastAPI')"},
+                        "reason": {"type": "string", "description": "为什么选这个流程 (给用户看)"},
+                    },
+                    "required": ["name", "reason"],
+                },
+            },
+        },
     ]
     return tools
 
@@ -222,6 +238,7 @@ class MainAgent:
         # 简短对话历史 (本轮会话; 长期记忆走 MemoryStore)
         self.history: list[dict[str, Any]] = []
         self._last_user_message: str = ""  # 最近一条用户消息 (供 refine_plan 用)
+        self._procedure_store: ProcedureStore | None = None  # L4 程序记忆 (懒加载)
         self.backend = self._select_backend()
         self.client: OpenAI | None = None
         self.model: str = ""
@@ -246,6 +263,11 @@ class MainAgent:
         if has_llm:
             return "llm"
         return "codex" if self._local_main_agent_ready() else ""
+
+    def _get_procedure_store(self) -> ProcedureStore:
+        if self._procedure_store is None:
+            self._procedure_store = ProcedureStore(self.config.memory_root_path)
+        return self._procedure_store
 
     def _local_main_agent_ready(self) -> bool:
         name = self.config.orchestrator.main_local_agent or "codex"
@@ -317,6 +339,23 @@ class MainAgent:
         memory_text = f"{self.memory.render_core_for_prompt()}\n已知事实:\n{facts_text}"
         if episodic_text:
             memory_text += f"\n{episodic_text}"
+
+        # L4 程序记忆: 向量匹配相关流程
+        proc_text = ""
+        if user_message:
+            try:
+                store = self._get_procedure_store()
+                matched = store.search(user_message, top_k=3)
+                if matched:
+                    proc_lines = ["可复用流程 (匹配到已有流程, 可用 run_procedure 执行):"]
+                    for p, score in matched:
+                        proc_lines.append(f"  - {p.name} ({p.description[:40]}) — 匹配度 {score:.2f}, {len(p.steps)} 步")
+                    proc_text = "\n".join(proc_lines)
+            except Exception as e:
+                logger.debug(f"L4 匹配失败: {e}")
+
+        if proc_text:
+            memory_text += f"\n{proc_text}"
 
         return SYSTEM_PROMPT_TEMPLATE.format(profiles=profiles_text, memory=memory_text)
 
@@ -494,6 +533,9 @@ class MainAgent:
             console.print(f"[blue]项目切换:[/blue] {name} — {brief}")
             return f"当前项目设为 {name}"
 
+        if fn == "run_procedure":
+            return self._handle_run_procedure(args, result, on_chunk)
+
         return "未知工具"
 
     def _handle_plan_tasks(self, args: dict, result: TurnResult, on_chunk=None) -> str:
@@ -590,6 +632,38 @@ class MainAgent:
             max_concurrency=self.config.orchestrator.max_concurrency,
         )
         result.dag_result = dag_result
+        return dag_result.all_outputs_text()
+
+    def _handle_run_procedure(self, args: dict, result: TurnResult, on_chunk=None) -> str:
+        """执行一个已保存的流程。"""
+        name = args.get("name", "")
+        reason = args.get("reason", "")
+
+        store = self._get_procedure_store()
+        proc = store.get(name)
+        if not proc:
+            return f"错误: 流程 '{name}' 不存在。可用流程: {', '.join(p.name for p in store.list_all())}"
+
+        console.print(f"\n[cyan]执行流程:[/cyan] {proc.name} ← {reason}")
+        console.print(f"[dim]{proc.description} ({len(proc.steps)} 步)[/dim]")
+
+        subtasks = store.to_subtasks(proc)
+        result.dispatched_task = f"procedure:{proc.name}"
+        result.dispatched_agent = ",".join(s.agent for s in proc.steps)
+
+        dag_result = execute_plan(
+            subtasks,
+            lambda a, t, c: self._run_configured_agent(a, f"{t}\n\n上游上下文:\n{c}" if c else t, on_chunk),
+            max_concurrency=self.config.orchestrator.max_concurrency,
+        )
+        result.dag_result = dag_result
+
+        if dag_result.success:
+            store.increment_usage(name)
+            console.print(f"[green]✓ 流程 '{proc.name}' 完成 ({dag_result.duration:.1f}s)[/green]")
+        else:
+            console.print(f"[red]✗ 流程 '{proc.name}' 失败 ({dag_result.duration:.1f}s)[/red]")
+
         return dag_result.all_outputs_text()
 
     def _show_plan(self, tasks: list[SubTask]) -> None:

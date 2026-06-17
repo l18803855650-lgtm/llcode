@@ -210,6 +210,150 @@ def cmd_memory_reindex(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_procedure_add(args: argparse.Namespace) -> int:
+    """添加一个可复用流程。"""
+    cfg = load_config(args.config)
+    from .memory.procedure import Procedure, ProcedureStep, ProcedureStore
+
+    store = ProcedureStore(cfg.memory_root_path)
+
+    # 从参数或交互式输入
+    name = args.name or Prompt.ask("流程名称", default="my-procedure")
+    description = args.description or Prompt.ask("描述", default="")
+    tags_str = args.tags or Prompt.ask("标签 (逗号分隔)", default="")
+    tags = [t.strip() for t in tags_str.split(",") if t.strip()]
+
+    # 解析步骤
+    steps: list[ProcedureStep] = []
+    if args.steps:
+        for i, s in enumerate(args.steps):
+            parts = s.split(":", 1)
+            agent = parts[0].strip() if parts else "codex"
+            task = parts[1].strip() if len(parts) > 1 else s
+            steps.append(ProcedureStep(id=f"s{i+1}", agent=agent, task=task))
+    else:
+        console.print("\n[dim]输入步骤 (空行结束):[/dim]")
+        i = 0
+        while True:
+            line = Prompt.ask(f"  步骤 {i+1} (agent: task)", default="")
+            if not line:
+                break
+            parts = line.split(":", 1)
+            agent = parts[0].strip() if parts else "codex"
+            task = parts[1].strip() if len(parts) > 1 else line
+            steps.append(ProcedureStep(id=f"s{i+1}", agent=agent, task=task))
+            i += 1
+
+    if not steps:
+        console.print("[red]至少需要一个步骤[/red]")
+        return 1
+
+    # 触发关键词
+    trigger_str = args.trigger or Prompt.ask("触发关键词 (逗号分隔)", default="")
+    triggers = [t.strip() for t in trigger_str.split(",") if t.strip()]
+
+    proc = Procedure(
+        name=name,
+        description=description,
+        tags=tags,
+        steps=steps,
+        trigger_patterns=triggers,
+    )
+    store.add(proc)
+    console.print(f"[green]✓ 流程 '{name}' 已添加 ({len(steps)} 个步骤)[/green]")
+    return 0
+
+
+def cmd_procedure_list(args: argparse.Namespace) -> int:
+    """列出所有流程。"""
+    cfg = load_config(args.config)
+    from .memory.procedure import ProcedureStore
+
+    store = ProcedureStore(cfg.memory_root_path)
+    procs = store.list_all()
+
+    if not procs:
+        console.print("[yellow]暂无流程。使用 'llcode procedure add' 添加。[/yellow]")
+        return 0
+
+    table = Table(title="L4 程序记忆 — 流程清单", show_header=True, header_style="bold cyan")
+    table.add_column("名称", style="white")
+    table.add_column("描述", style="dim")
+    table.add_column("步骤", style="green")
+    table.add_column("使用", style="yellow")
+    table.add_column("标签", style="magenta")
+
+    for p in procs:
+        step_info = ", ".join(f"{s.agent}" for s in p.steps)
+        tags = ", ".join(p.tags[:3]) if p.tags else "-"
+        table.add_row(p.name, p.description[:40], f"{len(p.steps)}步 [{step_info}]", str(p.usage_count), tags)
+
+    console.print(table)
+    return 0
+
+
+def cmd_procedure_show(args: argparse.Namespace) -> int:
+    """显示一个流程的详情。"""
+    cfg = load_config(args.config)
+    from .memory.procedure import ProcedureStore
+
+    store = ProcedureStore(cfg.memory_root_path)
+    proc = store.get(args.name)
+    if not proc:
+        console.print(f"[red]流程 '{args.name}' 不存在[/red]")
+        return 1
+
+    from rich.markdown import Markdown
+    md_path = store._md_path(args.name)
+    if md_path.exists():
+        md = Markdown(md_path.read_text(encoding="utf-8"))
+        console.print(md)
+    else:
+        console.print(f"[red]找不到文件 {md_path}[/red]")
+    return 0
+
+
+def cmd_procedure_run(args: argparse.Namespace) -> int:
+    """执行一个流程。"""
+    cfg = load_config(args.config)
+    from .memory.procedure import ProcedureStore
+
+    store = ProcedureStore(cfg.memory_root_path)
+    proc = store.get(args.name)
+    if not proc:
+        console.print(f"[red]流程 '{args.name}' 不存在[/red]")
+        return 1
+
+    console.print(f"[cyan]执行流程 '{proc.name}' ({len(proc.steps)} 步)...[/cyan]")
+    subtasks = store.to_subtasks(proc)
+
+    # 构建 runner (用本地 agents)
+    from .agents import detect_all
+    detected = detect_all()
+    from .agents import run_adapter
+    from .orchestrator import execute_plan
+
+    def runner(agent: str, task: str, context: str | None) -> Any:
+        from .agents import adapter_for
+        full_task = f"{task}\n\n{context}" if context else task
+        adapter = adapter_for(agent, timeout=cfg.agents.get(agent, type("", (), {"timeout": 300})()).timeout if hasattr(cfg.agents.get(agent, None), "timeout") else 300)
+        return run_adapter(adapter, full_task)
+
+    result = execute_plan(
+        subtasks,
+        runner,
+        max_concurrency=cfg.orchestrator.max_concurrency,
+    )
+
+    if result.success:
+        store.increment_usage(args.name)
+        console.print(f"[green]✓ 流程 '{args.name}' 执行成功 ({result.duration:.1f}s)[/green]")
+    else:
+        console.print(f"[red]✗ 流程 '{args.name}' 执行失败 ({result.duration:.1f}s)[/red]")
+
+    return 0 if result.success else 1
+
+
 def _runs_root(cfg: Config) -> Path:
     return _path_from_config(cfg.runtime.runs_root)
 
@@ -660,6 +804,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_recall.set_defaults(func=cmd_memory_recall)
     p_reindex = memory_sub.add_parser("reindex", help="给老记忆补向量 (升级到 Phase 1 向量检索)")
     p_reindex.set_defaults(func=cmd_memory_reindex)
+    p_procedure = memory_sub.add_parser("procedure", help="L4 程序记忆 (可复用流程)")
+    procedure_sub = p_procedure.add_subparsers(dest="procedure_command")
+    p_proc_add = procedure_sub.add_parser("add", help="添加新流程")
+    p_proc_add.add_argument("name", nargs="?", default=None, help="流程名称")
+    p_proc_add.add_argument("--description", default=None, help="描述")
+    p_proc_add.add_argument("--tags", default=None, help="标签 (逗号分隔)")
+    p_proc_add.add_argument("--trigger", default=None, help="触发关键词 (逗号分隔)")
+    p_proc_add.add_argument("--steps", nargs="*", default=None, help="步骤 (agent:task)")
+    p_proc_add.set_defaults(func=cmd_procedure_add)
+    p_proc_list = procedure_sub.add_parser("list", help="列出所有流程")
+    p_proc_list.set_defaults(func=cmd_procedure_list)
+    p_proc_show = procedure_sub.add_parser("show", help="显示流程详情")
+    p_proc_show.add_argument("name", help="流程名称")
+    p_proc_show.set_defaults(func=cmd_procedure_show)
+    p_proc_run = procedure_sub.add_parser("run", help="执行流程")
+    p_proc_run.add_argument("name", help="流程名称")
+    p_proc_run.set_defaults(func=cmd_procedure_run)
 
     # ── chat ──
     p_chat = sub.add_parser("chat", help="进入主 Agent 对话")
