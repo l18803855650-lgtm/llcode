@@ -48,21 +48,23 @@ def main() -> int:
         return cli_main()
 
     # 无参数: 启动 Web UI + 开浏览器
-    from llcode.config import CONFIG_DIR
-    from llcode.ui import run_ui
+    from llcode.config import CONFIG_DIR, load_config
+    from llcode.ui.app import run_ui
+
+    cfg = load_config()
 
     # 提示用户
     print("=" * 60)
-    print("  LLCode 控制台正在启动...")
-    print("  Web UI: http://127.0.0.1:8765")
+    print(f"  LLCode 控制台正在启动...")
+    print(f"  Web UI: http://{cfg.ui.host}:{cfg.ui.port}")
     print("  按 Ctrl+C 停止")
     print("=" * 60)
 
     # 开浏览器
-    _open_browser("http://127.0.0.1:8765")
+    _open_browser(f"http://{cfg.ui.host}:{cfg.ui.port}")
 
     # 启动 UI (阻塞)
-    run_ui(host="127.0.0.1", port=8765, open_browser=False)
+    run_ui(cfg, root / "data")
     return 0
 
 
