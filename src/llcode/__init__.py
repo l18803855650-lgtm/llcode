@@ -4,4 +4,4 @@
 codex/claude/zcode/antigravity, 并用五层记忆系统长期沉淀项目记忆。
 """
 
-__version__ = "0.2.0"
+__version__ = "0.5.0"

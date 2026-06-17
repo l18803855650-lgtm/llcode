@@ -30,7 +30,7 @@ console = Console()
 def banner() -> None:
     console.print(
         Panel.fit(
-            "[bold cyan]LLCode[/bold cyan] v0.3 - CLI-first 本地 Agent 调度器\n"
+            "[bold cyan]LLCode[/bold cyan] v0.5 - 个人 Agent 调度中心\n"
             "[dim]init | check | run | agents | models | memory | chat | start | ui[/dim]",
             border_style="cyan",
         )
@@ -750,7 +750,7 @@ def _show_memory(memory: MemoryStore) -> None:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="llcode", description="LLCode v0.3 CLI-first 本地 Agent 调度器")
+    parser = argparse.ArgumentParser(prog="llcode", description="LLCode v0.5 个人 Agent 调度中心")
     parser.add_argument("--config", default=None, help="指定配置文件路径")
     sub = parser.add_subparsers(dest="command")
 
