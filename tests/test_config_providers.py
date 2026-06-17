@@ -326,11 +326,10 @@ class TestCLIParserModels:
         args = parser.parse_args(["status"])
         assert args.command == "status"
 
-    def test_ui_aliases_to_start(self):
-        from llcode.cli import build_parser
-        parser = build_parser()
-        args = parser.parse_args(["ui"])
-        assert hasattr(args, "func")
-        # ui 现在指向 cmd_start
-        from llcode.cli import cmd_start
-        assert args.func is cmd_start
+def test_ui_aliases_to_start():
+    """ui 命令已移除 (Web UI 由 AGY 重新设计)。"""
+    import pytest
+    from llcode.cli import build_parser
+    parser = build_parser()
+    with pytest.raises(SystemExit):
+        parser.parse_args(["ui"])

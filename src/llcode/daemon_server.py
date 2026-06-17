@@ -19,6 +19,7 @@ from pathlib import Path
 from llcode.config import PROJECT_ROOT, load_config
 from llcode.daemon import PID_FILE, write_pid
 from llcode.agents import detect_all, save_detection
+from llcode.memory import MemoryStore
 
 logger = logging.getLogger("llcode.daemon_server")
 
@@ -76,11 +77,32 @@ def main() -> int:
     signal.signal(signal.SIGINT, _shutdown)
     signal.signal(signal.SIGTERM, _shutdown)
 
-    # 启动 UI (内含飞书桥)
+    # 启动 Feishu 桥
     try:
-        from llcode.ui import run_ui
-        logger.info(f"Web UI: http://{cfg.ui.host}:{cfg.ui.port}")
-        run_ui(cfg, PROJECT_ROOT, config_path=args.config)
+        feishu = cfg.feishu
+        if feishu.enabled and feishu.app_id and feishu.app_secret:
+            logger.info("飞书桥启动中...")
+            memory = MemoryStore(cfg.memory_root_path)
+            from llcode.feishu import FeishuBridge
+            bridge = FeishuBridge(
+                app_id=feishu.app_id,
+                app_secret=feishu.app_secret,
+                config=cfg,
+                memory=memory,
+                detected=detected,
+            )
+            logger.info(f"飞书桥: {bridge.status_text}")
+
+            # 阻塞等待
+            import time
+            while True:
+                time.sleep(1)
+        else:
+            logger.info("飞书未配置。启动聊天模式...")
+            logger.info("运行 'llcode chat' 进入交互式聊天")
+            import time
+            while True:
+                time.sleep(1)
     except KeyboardInterrupt:
         logger.info("收到 KeyboardInterrupt, 正在关闭...")
     except Exception as e:

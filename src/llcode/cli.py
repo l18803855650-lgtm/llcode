@@ -22,7 +22,6 @@ from .daemon import daemon_status, is_running, start_daemon, stop_daemon
 from .feishu import load_feishu_state
 from .memory import MemoryStore
 from .orchestrator import MainAgent, RunRecorder, SubTask, TaskStatus, execute_plan
-from .ui import run_ui
 
 console = Console()
 
@@ -31,7 +30,7 @@ def banner() -> None:
     console.print(
         Panel.fit(
             "[bold cyan]LLCode[/bold cyan] v0.5 - 个人 Agent 调度中心\n"
-            "[dim]init | check | run | agents | models | memory | chat | start | ui[/dim]",
+            "[dim]chat | start | stop | status | agents | models | memory | run | init | check[/dim]",
             border_style="cyan",
         )
     )
@@ -504,55 +503,12 @@ def cmd_run(args: argparse.Namespace) -> int:
 
 
 def cmd_chat(args: argparse.Namespace) -> int:
+    """进入交互式聊天或发送单条消息。"""
     cfg = load_config(args.config)
-    detected = detect_all()
-    save_detection(detected, cfg.memory_root_path.parent / "detection.json")
-    memory = init_memory(cfg, args.project)
-
-    try:
-        agent = MainAgent(cfg, memory, detected)
-    except ValueError as e:
-        console.print(f"[red]初始化失败: {e}[/red]")
-        console.print("[yellow]请配置 llm.api_key，或安装并登录可执行的本地 codex。[/yellow]")
-        return 1
-
-    console.print(
-        f"[green][OK] 就绪。[/green] 当前项目: [bold]{memory.core.current_project}[/bold] "
-        f"后端: {agent.backend} 模型: {agent.model or '(codex 本地)'} 分工确认: {agent.mode}"
-    )
+    from .tui import interactive_chat, single_chat
     if args.message:
-        result = agent.chat(args.message)
-        return 0 if result.reply_text else 1
-
-    console.print("[dim]输入消息与主 agent 对话; /memory /recall /agents /mode /quit[/dim]\n")
-    while True:
-        try:
-            user_input = Prompt.ask("[bold blue]你[/bold blue]").strip()
-        except (EOFError, KeyboardInterrupt):
-            console.print("\n[dim]再见。[/dim]")
-            return 0
-        if not user_input:
-            continue
-        if user_input in ("/quit", "/exit", "/q"):
-            console.print("[dim]再见。[/dim]")
-            return 0
-        if user_input == "/memory":
-            _show_memory(memory)
-            continue
-        if user_input == "/recall":
-            q = Prompt.ask("召回关键词")
-            console.print(memory.render_recall_for_prompt(q, memory.core.current_project))
-            continue
-        if user_input == "/agents":
-            print_detection_table(detected)
-            continue
-        if user_input == "/mode":
-            new_mode = Prompt.ask("分工确认模式 (auto/manual)", default=agent.mode)
-            if new_mode in ("auto", "manual"):
-                agent.mode = new_mode
-            continue
-        agent.chat(user_input)
-        console.print()
+        return single_chat(cfg, args.message)
+    return interactive_chat(cfg)
 
 
 def cmd_models_list(args: argparse.Namespace) -> int:
@@ -823,9 +779,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_proc_run.set_defaults(func=cmd_procedure_run)
 
     # ── chat ──
-    p_chat = sub.add_parser("chat", help="进入主 Agent 对话")
-    p_chat.add_argument("message", nargs="?", help="单次消息")
-    p_chat.add_argument("--project", default=None, help="项目名")
+    p_chat = sub.add_parser("chat", help="进入交互式终端聊天 (主界面)")
+    p_chat.add_argument("message", nargs="?", help="单次消息 (不加则进入交互模式)")
     p_chat.set_defaults(func=cmd_chat)
 
     # ── start ──
@@ -841,9 +796,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_status = sub.add_parser("status", help="显示 LLCode 状态")
     p_status.set_defaults(func=cmd_status)
 
-    # ── ui ── (兼容旧命令, 等同于 start)
-    p_ui = sub.add_parser("ui", help="启动本地 Web 控制台 (等同 start)")
-    p_ui.set_defaults(func=cmd_start)
+    # ── ui ── (已移除, Web UI 由 AGY 重新设计)
+    # 保留一个友好的提示
+    # 用户输入 llcode ui 时, argparse 会显示 "argument command: invalid choice"
+    # 这里不再注册, 因为已无前端 UI
 
     return parser
 

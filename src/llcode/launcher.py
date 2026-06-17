@@ -37,7 +37,7 @@ def _open_browser(url: str) -> None:
 
 
 def main() -> int:
-    """桌面入口: 无参数 → Web UI; 有参数 → CLI。"""
+    """桌面入口: 无参数 → 交互式聊天; 有参数 → CLI。"""
     root = _project_root()
     os.chdir(root)
     _ensure_data_dirs(root)
@@ -47,25 +47,17 @@ def main() -> int:
         from llcode.cli import main as cli_main
         return cli_main()
 
-    # 无参数: 启动 Web UI + 开浏览器
-    from llcode.config import CONFIG_DIR, load_config
-    from llcode.ui.app import run_ui
+    # 无参数: 启动交互式聊天
+    from llcode.config import load_config
+    from llcode.tui import interactive_chat
 
     cfg = load_config()
+    print()
+    print("  LLCode v0.5 — 个人 Agent 调度中心")
+    print("  输入 /help 查看命令")
+    print()
 
-    # 提示用户
-    print("=" * 60)
-    print(f"  LLCode 控制台正在启动...")
-    print(f"  Web UI: http://{cfg.ui.host}:{cfg.ui.port}")
-    print("  按 Ctrl+C 停止")
-    print("=" * 60)
-
-    # 开浏览器
-    _open_browser(f"http://{cfg.ui.host}:{cfg.ui.port}")
-
-    # 启动 UI (阻塞)
-    run_ui(cfg, root / "data")
-    return 0
+    return interactive_chat(cfg)
 
 
 if __name__ == "__main__":
