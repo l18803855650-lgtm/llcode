@@ -262,11 +262,11 @@ def _show_memory(memory: MemoryStore) -> None:
     from rich import box as rich_box
     core = memory.render_core_for_prompt()
     console.print(Panel(core or "(空)", title="L1 工作记忆", border_style="magenta"))
-    facts = memory._load_all_facts()[:8]  # noqa: SLF001
+    facts = memory.list_facts(limit=8)
     if facts:
         lines = [f"  - {f.subject} {f.relation} {f.obj}" for f in facts]
         console.print(Panel("\n".join(lines), title="L3 已知事实", border_style="magenta"))
-    events = memory._load_all_episodic()[-5:]  # noqa: SLF001
+    events = memory.list_events(limit=5)
     if events:
         lines = []
         for e in events:

@@ -14,6 +14,7 @@ from flask import Flask, jsonify, request
 
 from llcode.version import __version__
 from llcode.services.api import api_error, api_success
+from llcode.services.health import BackendHealthService
 from llcode.services.openapi import build_openapi_spec
 from llcode.services.security import SecurityService
 from llcode.ui.execution import ExecutionTracker
@@ -53,6 +54,12 @@ def create_flask_app() -> Flask:
 
     @app.before_request
     def enforce_security():
+        if request.method == "OPTIONS":
+            response = jsonify({"ok": True})
+            response.headers["Access-Control-Allow-Origin"] = "*"
+            response.headers["Access-Control-Allow-Headers"] = "*"
+            response.headers["Access-Control-Allow-Methods"] = "*"
+            return response
         if not request.path.startswith("/api/"):
             return None
         ok, msg = security.check_auth(request)
@@ -62,6 +69,13 @@ def create_flask_app() -> Flask:
         if not ok:
             return jsonify(api_error("csrf_failed", msg)), 403
         return None
+
+    @app.after_request
+    def add_cors_headers(response):
+        response.headers["Access-Control-Allow-Origin"] = "*"
+        response.headers["Access-Control-Allow-Headers"] = "*"
+        response.headers["Access-Control-Allow-Methods"] = "*"
+        return response
 
     @app.get("/")
     def index():
@@ -85,6 +99,12 @@ def create_flask_app() -> Flask:
     @app.get("/api/openapi.json")
     def api_openapi():
         return jsonify(api_success(build_openapi_spec()))
+
+    @app.get("/api/modules")
+    def api_modules():
+        return jsonify(api_success(
+            BackendHealthService(runtime, execution, approval, security).snapshot()
+        ))
 
     register_routes(app, runtime, execution, approval)
     return app

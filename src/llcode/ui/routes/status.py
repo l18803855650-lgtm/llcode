@@ -5,7 +5,6 @@ from flask import Flask, jsonify
 
 from llcode.agents.detection_cache import get_cached_detection
 from llcode.services.api import api_success
-from llcode.services.agent_registry import AgentRegistryService
 from llcode.services.memory import MemoryService
 from llcode.ui.execution import ExecutionTracker
 from llcode.ui.runtime import AppRuntime
@@ -21,11 +20,9 @@ def register_status_routes(
         runtime.ensure_initialized()
         runtime.detected = get_cached_detection(ttl=15.0)
         assert runtime.cfg is not None and runtime.detected is not None and runtime.memory is not None
-        agents = AgentRegistryService(runtime.cfg)
-        agents.detected = runtime.detected
         active = runtime.cfg.active_provider()
         data = {
-            "detected_agents": {k: v.to_dict() for k, v in agents.detected.items()},
+            "detected_agents": {k: v.to_dict() for k, v in runtime.detected.items()},
             "active_project": {
                 "name": runtime.memory.core.current_project,
                 "brief": runtime.memory.core.project_brief,

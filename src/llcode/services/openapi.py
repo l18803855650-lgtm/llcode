@@ -39,6 +39,7 @@ def build_openapi_spec() -> dict[str, Any]:
         },
         "paths": {
             "/api/status": {"get": _op("Read runtime status")},
+            "/api/modules": {"get": _op("Read backend module health")},
             "/api/security": {"get": _op("Read auth/CSRF policy")},
             "/api/openapi.json": {"get": _op("Read OpenAPI document")},
             "/api/chat": {"post": _op("Start a chat execution")},
@@ -50,6 +51,9 @@ def build_openapi_spec() -> dict[str, Any]:
             "/api/providers": {"get": _op("List providers"), "post": _op("Add or update a provider")},
             "/api/providers/test": {"post": _op("Test provider connectivity")},
             "/api/providers/activate": {"post": _op("Activate a provider")},
+            "/api/agents": {"post": _op("Add or update a custom local agent")},
+            "/api/agents/{name}": {"delete": _op("Remove a custom local agent")},
+            "/api/runs/agent-calls": {"get": _op("List recent agent adapter calls")},
             "/api/settings": {"get": _op("Read settings"), "post": _op("Update settings")},
             "/api/memory": {"get": _op("Read memory snapshot")},
             "/api/usage": {"get": _op("Read usage aggregation")},

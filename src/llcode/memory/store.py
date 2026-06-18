@@ -193,6 +193,11 @@ class MemoryStore:
                 continue
         return out
 
+    def list_events(self, limit: int | None = None) -> list[EpisodicEvent]:
+        """Return persisted episodic events in chronological order."""
+        events = self._load_all_episodic()
+        return events[-limit:] if limit is not None else events
+
     # ---------- L3 Semantic ----------
     def add_fact(self, fact: SemanticFact) -> None:
         if not fact.created_at:
@@ -222,8 +227,13 @@ class MemoryStore:
                 continue
         return out
 
+    def list_facts(self, limit: int | None = None) -> list[SemanticFact]:
+        """Return persisted semantic facts in chronological order."""
+        facts = self._load_all_facts()
+        return facts[-limit:] if limit is not None else facts
+
     def facts_for(self, subject: str) -> list[SemanticFact]:
-        return [f for f in self._load_all_facts() if f.subject == subject]
+        return [f for f in self.list_facts() if f.subject == subject]
 
     # ---------- 召回 (Phase 1: 混合向量 + 关键词) ----------
     def recall(self, query: str, project: str | None = None, top_k: int = 8) -> dict[str, Any]:
@@ -234,8 +244,8 @@ class MemoryStore:
         - 老数据无 embedding 的自动补算并持久化回写 (一次性, 后续 O(1))
         - 完全无 embedding 字段时降级到纯关键词 (向后兼容)
         """
-        facts = self._load_all_facts()
-        events = self._load_all_episodic()
+        facts = self.list_facts()
+        events = self.list_events()
 
         # 查询向量 (混合打分用)
         query_vec = embed_text(query) if query else None

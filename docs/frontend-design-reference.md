@@ -1,35 +1,82 @@
 # LLCode 前端设计参考
 
-本文档给新前端使用。当前后端不再内置旧静态页面，前端应作为独立项目运行，通过 HTTP/SSE 调用 LLCode Backend API。
+本文档面向后续前端设计和重构。当前实现是独立静态前端，代码位于 `frontend/`，默认通过 HTTP 调用本地 LLCode 后端。
 
-## 产品定位
+## 定位
 
-LLCode 前端不是营销页，而是本地 Agent 调度工作台。第一屏应直接进入可操作的控制台，让用户看到本机 agent、当前 provider、会话、执行状态、审批和记忆概况。
+LLCode 前端是本地 Agent 调度工作台，不是营销页。第一屏应直接进入可操作界面，让用户看到后端连接、本机智能体、模型接入、执行状态、记忆和飞书桥接。
 
-推荐风格：
+设计关键词：
 
-- 安静、紧凑、工程化，适合长期打开和反复扫描。
-- 优先信息密度和状态可读性，少做大面积装饰。
-- 用任务状态、日志、审批和配置反馈建立“可控感”。
-- 保持浅色/深色主题都可读，但不要依赖单一紫蓝渐变。
+- 中文优先，界面文案全部使用简体中文。
+- 安静、清晰、工程化，适合长时间打开。
+- 信息密度适中，避免大面积装饰和重复卡片。
+- 使用状态色表达执行、连接、审批和错误。
+- 技术值保持原样，例如模型名、Agent 名、API 地址和密钥占位符。
 
-## 基础接入
+## 视觉基准
 
-默认后端地址：
+当前视觉方向：
+
+- 左侧深色紧凑导航：`总览`、`任务`、`模型`、`记忆`、`飞书`。
+- 主区浅色工作台：顶部标题、操作按钮、状态提示、内容面板。
+- 主要强调色：青绿色，用于连接状态、主按钮和运行状态。
+- 面板圆角控制在 8px 左右，边框和阴影都要轻。
+- 日志、执行 ID、代码内容使用等宽字体。
+
+参考图由 Image Gen 生成，用于风格方向，不作为像素级规范。当前会话生成图保存在 Codex 生成图片目录下；如果需要进项目资产目录，建议另存为 `docs/assets/llcode-frontend-reference.png` 后再引用。
+
+## 当前静态前端
+
+文件结构：
+
+```text
+frontend/
+  index.html
+  css/app.css
+  js/api.js
+  js/components.js
+  js/app.js
+  start-frontend.bat
+```
+
+启动方式：
+
+```bat
+frontend\start-frontend.bat
+```
+
+默认访问：
+
+```text
+http://127.0.0.1:8088
+```
+
+默认后端：
 
 ```text
 http://127.0.0.1:8765
 ```
 
-服务发现：
+## 后端接入
+
+前端启动时先调用：
 
 ```http
-GET /
 GET /api/security
-GET /api/openapi.json
 ```
 
-统一响应 envelope：
+如果后端开启访问令牌：
+
+- 普通请求使用 `Authorization: Bearer <token>`。
+- SSE 连接不能带自定义 header，因此 token 通过查询参数传递：`?token=<token>`。
+
+如果后端开启 CSRF：
+
+- 写请求带 `X-CSRF-Token`。
+- 读请求不用 CSRF。
+
+统一响应结构：
 
 ```ts
 type ApiEnvelope<T> = {
@@ -43,267 +90,245 @@ type ApiEnvelope<T> = {
 }
 ```
 
-注意：为了兼容旧客户端，部分接口会把 `data` 里的常用字段也放在顶层。新前端应以 `ok/data/error` 为准。
+新前端应始终以 `ok/data/error` 为准，不依赖兼容旧客户端的顶层字段。
 
-## 安全流程
+## 页面与接口
 
-前端启动时先调用：
+### 总览
 
-```http
-GET /api/security
-```
+用途：展示后端连接、本机智能体、当前模型、执行状态和最近执行。
 
-如果返回 `auth_required=true`：
-
-- 后续请求带 `Authorization: Bearer <token>`。
-- token 来源可以是用户输入、本地安全存储或启动参数。
-
-如果返回 `csrf_enabled=true`：
-
-- 写请求带 `X-CSRF-Token: <csrf_token>`。
-- 读请求不需要 CSRF。
-
-建议封装一个统一 API client：
-
-- 自动拼接 base URL。
-- 自动附加 auth 和 CSRF header。
-- 自动 unwrap envelope。
-- 对 `ok=false` 统一抛出 typed error。
-
-## 页面结构
-
-### 1. Dashboard
-
-首屏默认页面，调用：
+接口：
 
 ```http
 GET /api/status
-GET /api/usage
-GET /api/executions?limit=10
+GET /api/executions?limit=30
 GET /api/approval/pending
 ```
 
-展示：
+关键展示：
 
-- 当前主 backend、活跃 provider、context window。
-- 本机 agent 检测结果。
-- 当前项目和记忆摘要。
-- 最近执行和当前执行状态。
-- 待审批提醒。
-- 飞书连接状态。
+- `detected_agents`：本机智能体列表。
+- `active_provider`：当前模型接入。
+- `active_project`：当前项目。
+- `execution_status`：执行状态。
+- `settings`：后端、审批、规划等设置。
 
-### 2. Chat Console
+### 任务
 
-核心工作区，调用：
+用途：发送任务、查看执行详情、子任务和日志。
+
+接口：
 
 ```http
 POST /api/chat
-GET /api/chat/status
+GET /api/executions?limit=30
 GET /api/executions/<execution_id>
+POST /api/executions/<execution_id>/cancel
 GET /api/v1/chat/stream/<client_id>
+GET /api/v1/conversations
+GET /api/v1/conversations/<conversation_id>/messages
 ```
 
-交互建议：
-
-- 输入框支持普通 chat 和 plan mode 切换。
-- 发送后立即保存 `execution_id`。
-- 优先用 SSE 展示 reasoning、phase、token、done、error。
-- SSE 不可用时轮询 `/api/executions/<execution_id>`。
-- 右侧显示 phase、任务 DAG、日志、context tokens。
-
-请求示例：
+发送请求：
 
 ```json
 {
-  "message": "检查项目并给出优化建议",
+  "message": "检查后端执行模块并给出优化建议",
   "plan_mode": false,
   "reasoning_effort": "medium",
   "client_id": "browser-tab-uuid"
 }
 ```
 
-### 3. Executions
+设计要求：
 
-执行历史和详情页，调用：
+- `/api/chat` 返回后立即保存 `execution_id`。
+- 优先使用 SSE 展示 `reasoning`、`phase`、`token`、`done`。
+- SSE 失败时轮询 `/api/executions/<execution_id>`。
+- 取消按钮必须只作用于当前 `execution_id`。
+- 不要用单一全局任务状态覆盖多个执行记录。
 
-```http
-GET /api/executions?limit=50
-GET /api/executions/<execution_id>
-POST /api/executions/<execution_id>/cancel
-```
+### 模型
 
-状态模型：
+用途：查看、保存、测试和激活模型接入。
 
-- `queued`
-- `running`
-- `completed`
-- `failed`
-- `cancelled`
-
-详情页应展示：
-
-- 输入任务、mode、backend、run_id。
-- phase、reply、error。
-- task 列表和每个 task 状态。
-- 结构化 logs。
-- cancel 按钮只作用于当前 `execution_id`。
-
-### 4. Providers & Settings
-
-模型和编排设置页，调用：
+接口：
 
 ```http
 GET /api/providers
 POST /api/providers
-DELETE /api/providers/<name>
 POST /api/providers/test
 POST /api/providers/activate
 GET /api/settings
-POST /api/settings
 ```
 
-设计建议：
+表单字段：
 
-- Provider key 默认只显示 masked。
-- 新增/编辑 provider 后提供“测试连接”和“设为主 provider”。
-- Settings 使用表单控件：select、number input、toggle。
-- 保存后刷新 `/api/status`。
+- 名称
+- 模型
+- 接口地址
+- 访问密钥
+- 上下文窗口
+- 保存后设为主模型接入
 
-### 5. Agents
+设计要求：
 
-Agent 管理可先复用 `/api/status` 的 `detected_agents`，自定义 agent 使用：
+- 密钥只在输入时填写，不回显完整密钥。
+- 测试连接和设为主模型应给出明确成功/失败提示。
+- 保存后刷新模型页和总览状态。
 
-```http
-POST /api/agents
-DELETE /api/agents/<name>
-```
+### 记忆
 
-建议字段：
+用途：查看工作记忆、最近事件、语义事实和流程记忆。
 
-- name
-- command
-- timeout
-- found/status/version
-- capability/profile
-
-### 6. Memory & Procedures
-
-记忆页调用：
+接口：
 
 ```http
 GET /api/memory
 ```
 
-展示：
+展示结构：
 
-- L1 core：当前项目、项目说明、用户画像。
-- L2 events：最近事件。
-- L3 facts：语义事实。
-- L4 procedures：可复用流程。
+- `core`：当前项目、项目说明、用户画像、固定事实。
+- `events`：最近事件。
+- `facts`：语义事实。
+- `procedures`：流程记忆。
 
-Procedure 的编辑/运行 API 后续会继续补齐，前端应预留列表、详情、运行记录和学习确认区域。
+### 飞书
 
-### 7. Conversations
+用途：配置飞书凭证、启动/停止桥接、生成二维码。
 
-会话页调用：
+接口：
 
 ```http
-GET /api/v1/conversations
-POST /api/v1/conversations
-GET /api/v1/conversations/<conversation_id>/messages
-POST /api/v1/session/switch
+GET /api/feishu/status
+POST /api/feishu/credentials
+POST /api/feishu/start
+POST /api/feishu/stop
+POST /api/feishu/qr
 ```
 
-建议：
+设计要求：
 
-- 左侧 conversation list。
-- 中间消息详情。
-- 右侧恢复上下文摘要。
-- 切换会话后刷新 Chat Console。
+- 凭证输入分为应用编号、应用密钥、加密密钥。
+- 二维码使用后端返回的 data URL。
+- 错误信息显示在飞书页内，不要只写入控制台。
 
-### 8. Approvals
+### 审批
 
-审批页或全局弹层，调用：
+用途：全局审批弹层。
+
+接口：
 
 ```http
 GET /api/approval/pending
 POST /api/approval/action
 ```
 
-行为：
+操作：
 
-- 轮询或随 execution 状态刷新。
-- 显示 agent、task、reason、created_at。
-- 支持 `allow_once`、`allow_session`、`deny`。
-- 多审批并发时优先使用后端返回的 approval id。
+- `allow_once`：允许一次。
+- `allow_session`：本会话允许。
+- `deny`：拒绝。
 
-### 9. Feishu
-
-飞书接入页，调用：
-
-```http
-GET /api/feishu/status
-POST /api/feishu/credentials
-POST /api/feishu/qr
-POST /api/feishu/start
-POST /api/feishu/stop
-POST /api/feishu/simulate
-```
-
-设计建议：
-
-- 凭证输入分 App ID、App Secret、Encrypt Key。
-- QR 结果直接渲染 data URL。
-- 状态区显示 enabled、connected、last_error。
-- simulate 用于本地测试，不应放在主操作流里。
-
-## 推荐前端状态模型
+## 推荐状态模型
 
 ```ts
-type AppState = {
-  security: SecurityState
-  status: RuntimeStatus | null
+type FrontendState = {
+  view: 'overview' | 'tasks' | 'models' | 'memory' | 'feishu'
+  connected: boolean
+  security: SecurityDTO | null
+  status: RuntimeStatusDTO | null
   providers: ProviderDTO[]
-  activeExecutionId: string | null
-  executionsById: Record<string, ExecutionDTO>
-  conversations: ConversationDTO[]
-  pendingApproval: ApprovalRequestDTO | null
-  memorySnapshot: MemorySnapshotDTO | null
+  executions: ExecutionDTO[]
+  selectedExecution: ExecutionDTO | null
+  memory: MemorySnapshotDTO | null
+  feishu: FeishuStatusDTO | null
+  approval: ApprovalRequestDTO | null
 }
 ```
 
 关键原则：
 
-- execution 必须按 `execution_id` 存储，不要只有一个全局状态。
-- Chat 页面和 Executions 页面读取同一份 execution store。
-- API client 统一处理 envelope、auth、CSRF、错误提示。
-- SSE 事件只更新 execution store，不直接操作页面局部状态。
+- `ExecutionDTO` 按 `execution_id` 管理。
+- API client 统一处理 envelope、认证、CSRF 和错误。
+- 页面切换后拉取对应数据，不只切换 DOM。
+- SSE 只更新执行状态和流式回复，不直接绕过状态层。
 
-## MVP 页面优先级
+## 组件拆分建议
 
-1. Dashboard + Chat Console
-2. Executions 详情页
-3. Providers & Settings
-4. Approvals
-5. Memory
-6. Conversations
-7. Feishu
-8. Agents 高级配置
+如果后续改为 React/Vue/Svelte，建议按后端能力拆模块：
 
-## 可视化建议
+```text
+src/
+  api/
+    client.ts
+    security.ts
+    status.ts
+    executions.ts
+    providers.ts
+    memory.ts
+    feishu.ts
+    approval.ts
+  features/
+    overview/
+    tasks/
+    models/
+    memory/
+    feishu/
+    approvals/
+  components/
+    AppShell
+    StatusBadge
+    MetricCard
+    DataPanel
+    EmptyState
+    Modal
+    LogViewer
+  styles/
+    tokens.css
+```
 
-- 执行状态使用小色点和短标签，不使用大面积警告色。
-- DAG task 用紧凑列表或 swimlane，先保证可读。
-- 日志使用 monospace、可折叠、可复制。
-- Provider/Agent 状态使用表格，支持按 status 过滤。
-- Dashboard 使用 2-3 列工作台布局，不做 landing hero。
+## 中文文案规范
 
-## 开发校验清单
+建议固定翻译：
 
-- 启动前端后先验证 `/api/security`。
-- 所有写请求都经过统一 API client。
-- 断网、401、403、500、`ok=false` 都有明确错误提示。
-- `/api/chat` 返回后立即保存 `execution_id`。
-- 刷新页面后可通过 `/api/executions` 恢复最近执行。
-- 取消按钮只取消当前 execution。
-- 不依赖 Flask 模板、`/static/*` 或旧 `app.js`。
+```text
+idle -> 空闲
+queued -> 排队中
+running -> 执行中
+completed -> 已完成
+failed -> 失败
+cancelled -> 已取消
+chat -> 对话
+run -> 运行
+plan -> 规划
+llm -> 大模型
+codex -> 本地 Codex
+global -> 全局
+```
+
+保留原样的技术值：
+
+- provider 名称
+- model 名称
+- agent 名称
+- execution id
+- API URL
+- token/key 占位符
+
+## 验证清单
+
+前端完成后至少验证：
+
+- `GET /api/security` 可用。
+- `GET /api/status`、`GET /api/memory`、`GET /api/providers`、`GET /api/executions` 返回 `ok=true`。
+- CORS 预检 `OPTIONS /api/status` 返回允许跨域。
+- 未连接后端时能打开连接设置。
+- 页面切换会拉取对应数据。
+- 空数据状态有中文提示。
+- 长 URL、长任务名、长 execution id 不撑破布局。
+- 移动端导航不遮挡主要内容。
+- 控制台无语法错误和未处理异常。
+

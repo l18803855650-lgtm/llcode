@@ -6,12 +6,10 @@ import json
 from flask import Flask, jsonify, request
 
 from llcode.services.api import api_error, api_success
+from llcode.services.agent_registry import AgentRegistryService
+from llcode.services.config_service import ConfigService
 from llcode.services.provider import ProviderService
-from llcode.config import (
-    add_agent_to_config,
-    remove_agent_from_config,
-    set_orchestrator_setting,
-)
+from llcode.services.usage import UsageService
 from llcode.ui.execution import ExecutionTracker
 from llcode.ui.runtime import AppRuntime, DATA_DIR
 
@@ -73,27 +71,19 @@ def register_provider_routes(
     @app.post("/api/agents")
     def api_agents_add():
         data = request.json or {}
-        name = (data.get("name") or "").strip()
-        command = (data.get("command") or "").strip()
-        if not name or not command:
-            return jsonify(api_error(
-                "invalid_agent",
-                "需要 name 和 command（命令里用 {prompt} 占位）",
-            )), 400
-        if "{prompt}" not in command:
-            command = command + " {prompt}"
-        add_agent_to_config(
-            name,
-            command,
-            int(data.get("timeout") or 300),
-            config_path=runtime.config_path,
-        )
+        runtime.ensure_initialized()
+        assert runtime.cfg is not None
+        ok, msg = AgentRegistryService(runtime.cfg, refresh=False).save_custom(data, config_path=runtime.config_path)
+        if not ok:
+            return jsonify(api_error("invalid_agent", msg)), 400
         runtime.reload()
         return jsonify(api_success({"status": "success"}))
 
     @app.delete("/api/agents/<name>")
     def api_agents_delete(name):
-        remove_agent_from_config(name, runtime.config_path)
+        runtime.ensure_initialized()
+        assert runtime.cfg is not None
+        AgentRegistryService(runtime.cfg, refresh=False).remove_custom(name, config_path=runtime.config_path)
         runtime.reload()
         return jsonify(api_success({"status": "success"}))
 
@@ -114,54 +104,35 @@ def register_provider_routes(
 
     @app.get("/api/usage")
     def api_usage():
-        from llcode.usage import aggregate
-
-        data = aggregate()
-        data["context_tokens"] = runtime.agent.context_tokens() if runtime.agent else 0
         runtime.ensure_initialized()
         assert runtime.cfg is not None
         active = runtime.cfg.active_provider()
-        data["context_window"] = 0
+        context_window = 0
         if active:
-            data["context_window"] = next(
+            context_window = next(
                 (p.max_tokens for n, p in runtime.cfg.providers.items() if n == active.name),
                 0,
             )
+        data = UsageService().aggregate(
+            context_tokens=runtime.agent.context_tokens() if runtime.agent else 0,
+            context_window=context_window,
+        )
         return jsonify(api_success(data))
 
     @app.get("/api/settings")
     def api_settings_get():
         runtime.ensure_initialized()
         assert runtime.cfg is not None
-        orchestrator = runtime.cfg.orchestrator
-        return jsonify(api_success({
-            "main_backend": orchestrator.main_backend,
-            "main_local_agent": orchestrator.main_local_agent,
-            "default_mode": orchestrator.default_mode,
-            "planning_mode": orchestrator.planning_mode,
-            "approval_mode": orchestrator.approval_mode,
-            "max_concurrency": orchestrator.max_concurrency,
-            "main_provider": orchestrator.main_provider,
-            "reasoning_effort": orchestrator.reasoning_effort,
-        }))
+        return jsonify(api_success(ConfigService(config_path=runtime.config_path, config=runtime.cfg).settings()))
 
     @app.post("/api/settings")
     def api_settings_set():
         data = request.json or {}
-        for key in (
-            "main_backend",
-            "main_local_agent",
-            "default_mode",
-            "planning_mode",
-            "approval_mode",
-            "max_concurrency",
-            "main_provider",
-            "reasoning_effort",
-        ):
-            if key in data:
-                val = data[key]
-                if key == "max_concurrency":
-                    val = int(val)
-                set_orchestrator_setting(key, val, runtime.config_path)
+        runtime.ensure_initialized()
+        assert runtime.cfg is not None
+        try:
+            changed = ConfigService(config_path=runtime.config_path, config=runtime.cfg).set_settings(data)
+        except (TypeError, ValueError) as exc:
+            return jsonify(api_error("invalid_settings", str(exc))), 400
         runtime.reload()
-        return jsonify(api_success({"status": "success"}))
+        return jsonify(api_success({"status": "success", "changed": changed}))

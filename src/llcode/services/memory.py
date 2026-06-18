@@ -13,8 +13,8 @@ class MemoryService:
         self.memory = memory
 
     def snapshot(self) -> dict[str, Any]:
-        facts = self.memory._load_all_facts()  # noqa: SLF001
-        events = self.memory._load_all_episodic()  # noqa: SLF001
+        facts = self.memory.list_facts()
+        events = self.memory.list_events()
         procedures = ProcedureStore(self.memory.root).list_all()
         return {
             "core": {

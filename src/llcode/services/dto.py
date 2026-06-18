@@ -47,6 +47,7 @@ def task_dto(task) -> dict[str, Any]:
 def conversation_dto(conversation) -> dict[str, Any]:
     return {
         "id": conversation.id,
+        "conversation_id": conversation.id,
         "title": conversation.title or "(新会话)",
         "created_at": conversation.created_at,
         "updated_at": conversation.updated_at,
@@ -63,6 +64,8 @@ def conversation_dto(conversation) -> dict[str, Any]:
 def message_dto(message) -> dict[str, Any]:
     return {
         "id": message.id,
+        "message_id": message.id,
+        "conversation_id": message.conversation_id,
         "role": message.role,
         "content": message.content,
         "tool_calls": message.tool_calls,

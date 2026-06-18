@@ -240,7 +240,7 @@ class MainAgent:
         profiles_text = "\n".join(prof_lines) if prof_lines else "(暂无可用子 agent)"
 
         # 记忆召回: 注入工作记忆(L1) + 已知事实(L3 摘要) + 情景记忆(L2 近期事件)
-        facts = self.memory._load_all_facts()[:15]  # noqa: SLF001
+        facts = self.memory.list_facts(limit=15)
         facts_text = "\n".join(f"- {f.subject} {f.relation} {f.obj}" for f in facts) or "(暂无)"
 
         # L2 情景召回: 看用户消息相关的历史执行 (哪些 agent 成功/失败过)
@@ -592,7 +592,7 @@ class MainAgent:
         if not result.reply_text or len(user_message) < 6:
             return
         try:
-            existing = {(f.subject, f.relation, f.obj) for f in self.memory._load_all_facts()[-40:]}  # noqa: SLF001
+            existing = {(f.subject, f.relation, f.obj) for f in self.memory.list_facts(limit=40)}
             prompt = (
                 "从下面这轮对话里抽取 0-3 条值得长期记住的稳定事实/偏好/项目决策, "
                 "用 JSON 数组返回, 每项 {subject, relation, obj}。"

@@ -118,7 +118,7 @@ def cmd_memory_reindex(args: argparse.Namespace) -> int:
     memory = init_memory(cfg, None)
 
     # episodic
-    events = memory._load_all_episodic()  # noqa: SLF001
+    events = memory.list_events()
     ep_total = len(events)
     ep_updated = 0
     if events:
@@ -130,7 +130,7 @@ def cmd_memory_reindex(args: argparse.Namespace) -> int:
                 f.write(json.dumps(asdict(e), ensure_ascii=False) + "\n")
 
     # semantic
-    facts = memory._load_all_facts()  # noqa: SLF001
+    facts = memory.list_facts()
     sf_total = len(facts)
     sf_updated = 0
     if facts:
@@ -735,7 +735,7 @@ def cmd_status(args: argparse.Namespace) -> int:
 
 def _show_memory(memory: MemoryStore) -> None:
     console.print(Panel(memory.render_core_for_prompt() or "(空)", title="L1 工作记忆"))
-    facts = memory._load_all_facts()  # noqa: SLF001
+    facts = memory.list_facts()
     if facts:
         from rich.table import Table
 
@@ -747,7 +747,7 @@ def _show_memory(memory: MemoryStore) -> None:
         for f in facts:
             t.add_row(f.subject, f.relation, f.obj, f.created_at[:10])
         console.print(t)
-    events = memory._load_all_episodic()  # noqa: SLF001
+    events = memory.list_events()
     if events:
         console.print(f"\n[dim]L2 情景记忆: 共 {len(events)} 条事件 (最近 5 条)[/dim]")
         for e in events[-5:]:

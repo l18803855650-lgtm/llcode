@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>LLCode 控制台</title>
+  <link rel="stylesheet" href="./css/app.css">
+</head>
+<body>
+  <div class="shell">
+    <aside class="side">
+      <div class="brand">
+        <div class="brand-mark">LL</div>
+        <div>
+          <strong>LLCode 控制台</strong>
+          <span>本地智能体调度</span>
+        </div>
+      </div>
+
+      <nav class="nav" aria-label="主导航">
+        <button class="nav-item active" data-view="overview" title="总览">
+          <span class="icon">⌂</span><span>总览</span>
+        </button>
+        <button class="nav-item" data-view="tasks" title="任务">
+          <span class="icon">▶</span><span>任务</span>
+        </button>
+        <button class="nav-item" data-view="models" title="模型">
+          <span class="icon">◫</span><span>模型</span>
+        </button>
+        <button class="nav-item" data-view="memory" title="记忆">
+          <span class="icon">◇</span><span>记忆</span>
+        </button>
+        <button class="nav-item" data-view="feishu" title="飞书">
+          <span class="icon">✦</span><span>飞书</span>
+        </button>
+      </nav>
+
+      <div class="side-footer">
+        <div class="mini-status" id="sideConnection">
+          <span class="dot muted"></span>
+          <span>正在连接</span>
+        </div>
+        <button class="ghost full" id="openConnect">连接设置</button>
+      </div>
+    </aside>
+
+    <main class="main">
+      <header class="topbar">
+        <div>
+          <h1 id="pageTitle">总览</h1>
+          <p id="pageSubtitle">连接后端后查看当前智能体、模型、任务与审批状态。</p>
+        </div>
+        <div class="top-actions">
+          <button class="ghost" id="refreshAll" title="刷新">刷新</button>
+          <button class="primary" data-view-link="tasks" title="新任务">新任务</button>
+        </div>
+      </header>
+
+      <section class="notice hidden" id="notice"></section>
+      <section class="content" id="app"></section>
+    </main>
+  </div>
+
+  <div class="modal hidden" id="connectModal" role="dialog" aria-modal="true" aria-labelledby="connectTitle">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h2 id="connectTitle">连接后端</h2>
+        <button class="icon-button" id="closeConnect" title="关闭">×</button>
+      </div>
+      <label class="field">
+        <span>接口地址</span>
+        <input id="apiBase" type="text" value="http://127.0.0.1:8765" autocomplete="off">
+      </label>
+      <label class="field">
+        <span>访问令牌</span>
+        <input id="apiToken" type="password" placeholder="后端开启鉴权时填写" autocomplete="off">
+      </label>
+      <p class="hint">默认后端地址是 http://127.0.0.1:8765。设置会保存在当前浏览器。</p>
+      <div class="modal-actions">
+        <button class="ghost" id="clearConnect">清除</button>
+        <button class="primary" id="saveConnect">保存并连接</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal hidden" id="approvalModal" role="dialog" aria-modal="true" aria-labelledby="approvalTitle">
+    <div class="modal-card danger-card">
+      <div class="modal-head">
+        <h2 id="approvalTitle">需要审批</h2>
+        <button class="icon-button" id="closeApproval" title="关闭">×</button>
+      </div>
+      <div id="approvalBody"></div>
+      <div class="modal-actions">
+        <button class="danger" data-approval="deny">拒绝</button>
+        <button class="ghost" data-approval="allow_session">本会话允许</button>
+        <button class="primary" data-approval="allow_once">允许一次</button>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="./js/app.js"></script>
+</body>
+</html>

@@ -9,9 +9,12 @@ from llcode.orchestrator.builtin_tools import BuiltinToolContext, BuiltinToolExe
 from llcode.orchestrator.approval import ApprovalPolicy
 from llcode.orchestrator.main_agent import MainAgent, TurnResult
 from llcode.services.api import api_error, api_success
+from llcode.services.agent_registry import AgentRegistryService
+from llcode.services.conversation import ConversationService
 from llcode.services.execution import ExecutionEventSink, ExecutionService
 from llcode.services.memory import MemoryService
 from llcode.services.provider import ProviderService
+from llcode.session import SessionStore
 from llcode.ui.server import create_flask_app, execution, runtime
 
 
@@ -47,6 +50,21 @@ def test_provider_service_returns_stable_dto():
     assert "reasoning_levels" in items[0]
 
 
+def test_agent_registry_can_save_without_detection(tmp_path):
+    cfg = Config()
+    cfg_path = tmp_path / "local.yaml"
+    service = AgentRegistryService(cfg, refresh=False)
+
+    ok, msg = service.save_custom(
+        {"name": "helper", "command": "echo {prompt}", "timeout": 5},
+        config_path=str(cfg_path),
+    )
+
+    assert ok is True
+    assert msg == ""
+    assert "helper" in cfg_path.read_text(encoding="utf-8")
+
+
 def test_memory_service_snapshot_shape(tmp_path):
     memory = MemoryStore(tmp_path / "memory")
     memory.add_episodic(
@@ -63,6 +81,19 @@ def test_memory_service_snapshot_shape(tmp_path):
     assert "events" in snap
     assert snap["events"][-1]["user_message"] == "hello"
     assert "procedures" in snap
+
+
+def test_conversation_service_returns_frontend_stable_ids(tmp_path):
+    store = SessionStore(tmp_path / "sessions.db")
+    service = ConversationService(store)
+    conv = service.create(project="demo")
+    store.save_message(conv["conversation_id"], "user", "hello")
+
+    messages = service.messages(conv["conversation_id"])
+
+    assert conv["id"] == conv["conversation_id"]
+    assert messages[0]["message_id"] == messages[0]["id"]
+    assert messages[0]["conversation_id"] == conv["conversation_id"]
 
 
 def test_execution_service_tracks_multiple_records():
@@ -155,6 +186,7 @@ def test_flask_routes_include_envelope(tmp_path, monkeypatch):
     providers = client.get("/api/providers").get_json()
     openapi = client.get("/api/openapi.json").get_json()
     security = client.get("/api/security").get_json()
+    modules = client.get("/api/modules").get_json()
 
     assert root["ok"] is True
     assert root["data"]["docs"] == "/api/openapi.json"
@@ -166,8 +198,12 @@ def test_flask_routes_include_envelope(tmp_path, monkeypatch):
     assert "providers" in providers
     assert openapi["ok"] is True
     assert openapi["data"]["openapi"] == "3.1.0"
+    assert "/api/modules" in openapi["data"]["paths"]
     assert security["ok"] is True
     assert security["auth_required"] is False
+    assert modules["ok"] is True
+    names = {m["name"] for m in modules["data"]["modules"]}
+    assert {"config", "providers", "agents", "memory", "conversations", "executions"}.issubset(names)
 
 
 def test_execution_get_and_cancel_routes(tmp_path, monkeypatch):
@@ -210,6 +246,7 @@ ui:
     client = app.test_client()
 
     assert client.get("/api/status").status_code == 401
+    assert client.get("/api/status?token=secret-token").status_code == 200
     sec = client.get("/api/security", headers={"Authorization": "Bearer secret-token"}).get_json()
     token = sec["csrf_token"]
     assert client.post(
@@ -222,6 +259,27 @@ ui:
         headers={"Authorization": "Bearer secret-token", "X-CSRF-Token": token},
         json={},
     ).status_code == 200
+
+
+def test_settings_route_validates_values(tmp_path, monkeypatch):
+    cfg_path = tmp_path / "local.yaml"
+    cfg_path.write_text("ui:\n  csrf_enabled: false\n", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    runtime.config_path = str(cfg_path)
+    runtime._inited = False  # noqa: SLF001
+    runtime.agent = None
+    execution.service = ExecutionService(load_existing=False)
+
+    app = create_flask_app()
+    client = app.test_client()
+
+    bad = client.post("/api/settings", json={"main_backend": "broken"})
+    good = client.post("/api/settings", json={"max_concurrency": 4})
+
+    assert bad.status_code == 400
+    assert bad.get_json()["error"]["code"] == "invalid_settings"
+    assert good.status_code == 200
+    assert good.get_json()["changed"]["max_concurrency"] == 4
 
 
 class FakeTransport:

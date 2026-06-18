@@ -42,7 +42,7 @@ class SecurityService:
         auth = request.headers.get("Authorization", "")
         if auth.lower().startswith("bearer "):
             return auth.split(" ", 1)[1].strip()
-        return request.headers.get("X-LLCode-Token", "")
+        return request.headers.get("X-LLCode-Token", "") or request.args.get("token", "")
 
     def check_auth(self, request: Any) -> tuple[bool, str]:
         if not self.auth_required:
