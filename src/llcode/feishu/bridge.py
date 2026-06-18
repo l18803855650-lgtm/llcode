@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from ..agents import detect_all, save_detection
+from ..agents.detection_cache import get_cached_detection
 from ..config import Config, is_real_llm_api_key
 from ..memory import MemoryStore
 from ..orchestrator import MainAgent
@@ -84,6 +85,7 @@ class FeishuBridge:
         # 持久化 MainAgent (守护进程模式下复用同一实例, 保持对话历史)
         self._agent: MainAgent | None = None
         self._agent_memory: MemoryStore | None = None
+        self._shutdown = False
 
     @property
     def configured(self) -> bool:
@@ -112,7 +114,7 @@ class FeishuBridge:
             if provider:
                 return True, "llm", f"{provider.name}/{provider.model}"
         if requested in ("auto", "codex"):
-            detected = detect_all()
+            detected = get_cached_detection(ttl=30.0)
             local = self.config.orchestrator.main_local_agent or "codex"
             info = detected.get(local)
             if info and info.found and info.non_interactive_ok and info.status in ("ready", "warning"):
@@ -138,6 +140,7 @@ class FeishuBridge:
             return self.status()
 
     def stop(self) -> FeishuBridgeStatus:
+        self._shutdown = True
         with self._lock:
             self._running = False
             ch = self._channel
@@ -154,36 +157,47 @@ class FeishuBridge:
         return self.status()
 
     def _run_background(self) -> None:
-        try:
-            from lark_oapi.channel import FeishuChannel
-            from lark_oapi.core.enum import LogLevel
+        """运行飞书长连接，带指数退避自动重连。"""
+        import time
+        retry_delay = 1.0  # 初始 1s
+        max_delay = 60.0   # 最多 60s
+        while not self._shutdown:
+            try:
+                from lark_oapi.channel import FeishuChannel
+                from lark_oapi.core.enum import LogLevel
 
-            channel = FeishuChannel(
-                app_id=self.config.feishu.app_id,
-                app_secret=self.config.feishu.app_secret,
-                encrypt_key=self.config.feishu.encrypt_key or None,
-                verification_token=self.config.feishu.verification_token or None,
-                domain=self.config.feishu.domain,
-                transport="ws",
-                log_level=LogLevel.INFO,
-            )
-            channel.on("message", self._on_message)
-            channel.on("error", lambda err: self._record("failed", f"channel error: {err}"))
-            channel.on("reconnecting", lambda: self._record("started", "Feishu reconnecting"))
-            channel.on("reconnected", lambda: self._record("completed", "Feishu reconnected"))
-            with self._lock:
-                self._channel = channel
-            self._mark_connected(True)
-            self._record("completed", "Feishu long connection started")
-            channel.start()
-        except Exception as e:  # noqa: BLE001
-            self._record("failed", f"Feishu bridge crashed: {e}")
-            self._mark_connected(False, last_error=str(e))
-        finally:
-            with self._lock:
-                self._running = False
-                self._channel = None
-            self._mark_connected(False)
+                channel = FeishuChannel(
+                    app_id=self.config.feishu.app_id,
+                    app_secret=self.config.feishu.app_secret,
+                    encrypt_key=self.config.feishu.encrypt_key or None,
+                    verification_token=self.config.feishu.verification_token or None,
+                    domain=self.config.feishu.domain,
+                    transport="ws",
+                    log_level=LogLevel.INFO,
+                )
+                channel.on("message", self._on_message)
+                channel.on("error", lambda err: self._record("failed", f"channel error: {err}"))
+                channel.on("reconnecting", lambda: self._record("started", "Feishu reconnecting"))
+                channel.on("reconnected", lambda: self._record("completed", "Feishu reconnected"))
+                with self._lock:
+                    self._channel = channel
+                self._mark_connected(True)
+                retry_delay = 1.0  # 成功连接后重置退避
+                self._record("completed", "Feishu long connection started")
+                channel.start()
+            except Exception as e:  # noqa: BLE001
+                self._record("failed", f"Feishu bridge crashed: {e}")
+                self._mark_connected(False, last_error=str(e))
+            finally:
+                with self._lock:
+                    self._running = False
+                    self._channel = None
+                self._mark_connected(False)
+            # 指数退避重连
+            if not self._shutdown:
+                self._record("started", f"Feishu retrying in {retry_delay:.0f}s...")
+                time.sleep(retry_delay)
+                retry_delay = min(retry_delay * 2, max_delay)
 
     async def _on_message(self, inbound: Any) -> None:
         """处理收到的飞书消息 (文本/图片/文件/音频/视频)。"""
@@ -322,6 +336,16 @@ class FeishuBridge:
         except Exception as e:
             logger.warning(f"飞书{media_type}下载失败 ({file_key}): {e}")
             return None
+
+    def simulate(self, text: str) -> str:
+        """本地模拟一条飞书文本消息, 走和真实消息相同的主 Agent 链路 (不发回飞书)。"""
+        text = (text or "").strip()
+        if not text:
+            return "(空消息)"
+        self._record("started", f"[simulate] {text}")
+        reply = self._handle_text(text)
+        self._record("completed", f"[simulate] {reply[:300]}")
+        return reply
 
     def _handle_text(self, text: str) -> str:
         """处理文本消息, 使用持久化 MainAgent 保持对话历史。"""

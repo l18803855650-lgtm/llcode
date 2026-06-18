@@ -165,6 +165,34 @@ def detect_all() -> dict[str, AgentInfo]:
     return result
 
 
+def apply_custom_agents(detected: dict[str, AgentInfo], agents_cfg: dict) -> dict[str, AgentInfo]:
+    """把 config 里自定义的子 agent (有 command) 合并进检测结果。
+
+    - 已检测到的 agent: 若 config 提供了 command, 视为显式可用 (status 提升为 ready)。
+    - 未检测到但 config 给了 command 的: 作为自定义 agent 加入 (found=True, ready)。
+    这样开源用户可以在 config/local.yaml 或 UI 里手动登记本机任意 CLI agent。
+    """
+    for name, ac in (agents_cfg or {}).items():
+        command = ac.command if hasattr(ac, "command") else (ac.get("command", "") if isinstance(ac, dict) else "")
+        if not command:
+            continue
+        info = detected.get(name)
+        if info is None:
+            info = AgentInfo(name=name)
+            detected[name] = info
+        if not info.found:
+            info.found = True
+            info.path = "(custom command)"
+            info.version = "(custom)"
+            info.note = "自定义 agent (来自配置)"
+        info.non_interactive_ok = True
+        if info.status not in ("ready", "warning"):
+            info.status = "ready"
+        if not info.capabilities:
+            info.capabilities = _capabilities_for(name) or ["custom"]
+    return detected
+
+
 def _capabilities_for(name: str) -> list[str]:
     return {
         "codex": ["code", "edit", "test", "json-events"],

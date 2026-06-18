@@ -1,4 +1,4 @@
-"""LLCode v0.3 CLI-first entrypoint."""
+"""LLCode CLI entrypoint."""
 from __future__ import annotations
 
 import argparse
@@ -11,6 +11,8 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.prompt import Prompt
 from rich.table import Table
+
+from . import __version__
 
 from .agents import AgentRunResult, detect_all, print_detection_table, save_detection
 from .agents.runner import AgentAdapter, adapter_for, run_adapter
@@ -29,7 +31,7 @@ console = Console()
 def banner() -> None:
     console.print(
         Panel.fit(
-            "[bold cyan]LLCode[/bold cyan] v0.5 - 个人 Agent 调度中心\n"
+            f"[bold cyan]LLCode[/bold cyan] v{__version__} - 个人 Agent 调度中心\n"
             "[dim]chat | start | stop | status | agents | models | memory | run | init | check[/dim]",
             border_style="cyan",
         )
@@ -70,70 +72,7 @@ def cmd_init(args: argparse.Namespace) -> int:
         console.print("如需覆盖请加 --force。")
         return 0
     target.parent.mkdir(parents=True, exist_ok=True)
-    text = """# LLCode local config. Do not commit this file.
-llm:
-  api_key: "sk-REPLACE_WITH_YOUR_KEY"
-  base_url: "https://api.openai.com/v1"
-  model: "gpt-4o-mini"
-
-# v0.3: 多 LLM 提供商 (优先于旧式 llm 字段)
-# 使用 llcode models add 添加, 或直接在此填写。
-providers: {}
-  # deepseek:
-  #   base_url: "https://api.deepseek.com/v1"
-  #   api_key: "sk-xxx"
-  #   model: "deepseek-chat"
-  #   max_tokens: 64000
-
-agents:
-  codex:
-    command: "codex exec -c service_tier=\\"fast\\" --skip-git-repo-check --sandbox workspace-write --json --output-last-message {outfile} {prompt}"
-    timeout: 300
-  claude:
-    command: "claude -p --output-format json {prompt}"
-    timeout: 300
-  antigravity:
-    command: "agy -p {prompt}"
-    timeout: 300
-  opencode:
-    command: "opencode run {prompt}"
-    timeout: 300
-
-memory:
-  root: "./data/memory"
-  recall_top_k: 8
-  context_max_messages: 20
-  context_compress_threshold: 16000
-
-runtime:
-  runs_root: "./data/runs"
-  project_root: "./data/memory/projects"
-
-feishu:
-  # Prefer llcode ui -> scan pairing. Credentials are filled automatically.
-  app_id: ""
-  app_secret: ""
-  encrypt_key: ""
-  verification_token: ""
-  domain: "https://open.feishu.cn"
-  enabled: false
-  auto_reply: true
-  project: "llcode"
-  mode: "chat"
-  scopes: []
-
-ui:
-  host: "127.0.0.1"
-  port: 8765
-  open_browser: true
-
-orchestrator:
-  max_concurrency: 3
-  default_mode: "auto"
-  main_backend: "auto"
-  main_local_agent: "codex"
-  main_provider: ""
-"""
+    text = (CONFIG_DIR / "config.example.yaml").read_text(encoding="utf-8")
     target.write_text(text, encoding="utf-8")
     console.print(f"[green]已生成配置:[/green] {target}")
     console.print("请把 llm.api_key 替换成真实值；不要提交 config/local.yaml。")
@@ -326,16 +265,9 @@ def cmd_procedure_run(args: argparse.Namespace) -> int:
     console.print(f"[cyan]执行流程 '{proc.name}' ({len(proc.steps)} 步)...[/cyan]")
     subtasks = store.to_subtasks(proc)
 
-    # 构建 runner (用本地 agents)
-    from .agents import detect_all
-    detected = detect_all()
-    from .agents import run_adapter
-    from .orchestrator import execute_plan
-
-    def runner(agent: str, task: str, context: str | None) -> Any:
-        from .agents import adapter_for
-        full_task = f"{task}\n\n{context}" if context else task
-        adapter = adapter_for(agent, timeout=cfg.agents.get(agent, type("", (), {"timeout": 300})()).timeout if hasattr(cfg.agents.get(agent, None), "timeout") else 300)
+    def runner(agent: str, task: str, context: str | None) -> AgentRunResult:
+        full_task = f"{task}\n\n上游上下文:\n{context}" if context else task
+        adapter = _adapter_for_task(agent, cfg)
         return run_adapter(adapter, full_task)
 
     result = execute_plan(
@@ -606,15 +538,117 @@ def cmd_models_test(args: argparse.Namespace) -> int:
     return 0 if ok else 1
 
 
+def cmd_models_remove(args: argparse.Namespace) -> int:
+    from .config import remove_provider_from_config
+    path = remove_provider_from_config(args.name, args.config)
+    console.print(f"[green]提供商 {args.name} 已从 {path} 删除[/green]")
+    return 0
+
+
+def cmd_models_use(args: argparse.Namespace) -> int:
+    from .config import set_orchestrator_setting
+    cfg = load_config(args.config)
+    if args.name not in cfg.providers:
+        console.print(f"[red]提供商 {args.name} 不存在。先用 'llcode models add' 添加。[/red]")
+        return 1
+    set_orchestrator_setting("main_provider", args.name, args.config)
+    console.print(f"[green]主 Agent 已切换到提供商: {args.name}[/green]")
+    return 0
+
+
+def cmd_feishu_set(args: argparse.Namespace) -> int:
+    from .config import update_feishu_config
+    updates = {}
+    if args.app_id:
+        updates["app_id"] = args.app_id
+    if args.app_secret:
+        updates["app_secret"] = args.app_secret
+    if args.encrypt_key:
+        updates["encrypt_key"] = args.encrypt_key
+    if not updates:
+        console.print("[yellow]未提供任何字段。用 --app-id / --app-secret / --encrypt-key。[/yellow]")
+        return 1
+    path = update_feishu_config(updates, args.config)
+    console.print(f"[green]飞书凭证已写入 {path}[/green]")
+    console.print("启动长连接: [bold]llcode feishu start[/bold] 或在 [bold]llcode ui[/bold] 里操作。")
+    return 0
+
+
+def cmd_feishu_qr(args: argparse.Namespace) -> int:
+    from .feishu import bot_applink
+    cfg = load_config(args.config)
+    url = args.url or bot_applink(cfg.feishu.app_id)
+    if not url:
+        console.print("[red]缺少 app_id, 且未提供 --url。先 llcode feishu set --app-id ...[/red]")
+        return 1
+    console.print(f"[cyan]扫码 URL:[/cyan] {url}")
+    try:
+        import qrcode
+        qr = qrcode.QRCode(border=1)
+        qr.add_data(url)
+        qr.make(fit=True)
+        qr.print_ascii(invert=True)
+    except Exception as e:  # noqa: BLE001
+        console.print(f"[yellow]终端二维码渲染失败 ({e})。用浏览器打开上面的 URL 或 llcode ui。[/yellow]")
+    return 0
+
+
+def cmd_feishu_start(args: argparse.Namespace) -> int:
+    cfg = load_config(args.config)
+    from .config import update_feishu_config
+    from .feishu import FeishuBridge
+    if not (cfg.feishu.app_id and cfg.feishu.app_secret):
+        console.print("[red]缺少 app_id/app_secret。先 llcode feishu set ...[/red]")
+        return 1
+    update_feishu_config({"enabled": True}, args.config)
+    data_dir = PROJECT_ROOT / "data"
+    bridge = FeishuBridge(
+        cfg,
+        state_path=data_dir / "feishu_state.json",
+        memory_factory=lambda _p: MemoryStore(cfg.memory_root_path),
+        detection_path=data_dir / "detection.json",
+    )
+    status = bridge.start()
+    if not status.running:
+        console.print(f"[red]启动失败: {status.last_error}[/red]")
+        return 1
+    console.print("[green]飞书长连接已启动 (前台)。Ctrl+C 退出。[/green]")
+    console.print(f"[dim]回复后端: {status.reply_backend} ({status.reply_detail})[/dim]")
+    try:
+        import time as _t
+        while True:
+            _t.sleep(1)
+    except KeyboardInterrupt:
+        bridge.stop()
+        console.print("\n[yellow]已停止飞书长连接。[/yellow]")
+    return 0
+
+
+def cmd_feishu_status(args: argparse.Namespace) -> int:
+    cfg = load_config(args.config)
+    state = load_feishu_state(PROJECT_ROOT / "data" / "feishu_state.json")
+    console.print(Panel("飞书状态", border_style="cyan"))
+    console.print(f"  app_id: {cfg.feishu.app_id or '(未配置)'}")
+    console.print(f"  enabled: {cfg.feishu.enabled}")
+    console.print(f"  connected: {state.connected}")
+    if state.last_error:
+        console.print(f"  [red]last_error: {state.last_error}[/red]")
+    if state.events:
+        console.print(f"  最近事件 ({len(state.events)} 条):")
+        for e in state.events[-5:]:
+            console.print(f"    [{e.get('timestamp', '')[:19]}] {e.get('type')}: {e.get('message', '')[:80]}")
+    return 0
+
+
 def cmd_start(args: argparse.Namespace) -> int:
-    """启动 LLCode 守护进程 (飞书桥 + Web UI)。"""
+    """启动 LLCode 守护进程 (飞书桥 + 本地 API 服务)。"""
     # 如果指定了 --foreground 或没有 --detach, 则前台运行
     foreground = getattr(args, "foreground", False)
 
     if foreground:
         cfg = load_config(args.config)
         console.print("[cyan]前台模式启动 LLCode...[/cyan]")
-        console.print(f"[cyan]Web UI:[/cyan] http://{cfg.ui.host}:{cfg.ui.port}")
+        console.print(f"[cyan]API:[/cyan] http://{cfg.ui.host}:{cfg.ui.port}")
 
         # 预检测 Agent
         detected = detect_all()
@@ -627,13 +661,28 @@ def cmd_start(args: argparse.Namespace) -> int:
         else:
             console.print("[yellow]无 LLM 提供商，将使用本地 codex 兜底[/yellow]")
 
-        # 启动 UI (内含飞书桥) — 前台阻塞运行
+        # 启动 API 服务 (内含飞书桥) — 前台阻塞运行
+        from .ui import run_ui
         run_ui(cfg, PROJECT_ROOT, config_path=args.config)
         return 0
 
     # 后台守护进程模式
     result = start_daemon(args.config)
     return result
+
+
+def cmd_ui(args: argparse.Namespace) -> int:
+    """启动 LLCode 本地 API 服务。"""
+    cfg = load_config(args.config)
+    console.print("[cyan]启动 LLCode 本地 API 服务...[/cyan]")
+    console.print(f"[cyan]API:[/cyan] http://{cfg.ui.host}:{cfg.ui.port}")
+
+    detected = detect_all()
+    save_detection(detected, cfg.memory_root_path.parent / "detection.json")
+
+    from .ui import run_ui
+    run_ui(cfg, PROJECT_ROOT, config_path=args.config)
+    return 0
 
 
 def cmd_stop(args: argparse.Namespace) -> int:
@@ -706,7 +755,7 @@ def _show_memory(memory: MemoryStore) -> None:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="llcode", description="LLCode v0.5 个人 Agent 调度中心")
+    parser = argparse.ArgumentParser(prog="llcode", description=f"LLCode v{__version__} 个人 Agent 调度中心")
     parser.add_argument("--config", default=None, help="指定配置文件路径")
     sub = parser.add_subparsers(dest="command")
 
@@ -750,6 +799,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_models_test = models_sub.add_parser("test", help="测试 LLM 提供商连接")
     p_models_test.add_argument("name", nargs="?", default=None, help="提供商名称 (空=测试全部)")
     p_models_test.set_defaults(func=cmd_models_test)
+    p_models_remove = models_sub.add_parser("remove", help="删除一个 LLM 提供商")
+    p_models_remove.add_argument("name", help="提供商名称")
+    p_models_remove.set_defaults(func=cmd_models_remove)
+    p_models_use = models_sub.add_parser("use", help="切换主 Agent 使用的提供商")
+    p_models_use.add_argument("name", help="提供商名称")
+    p_models_use.set_defaults(func=cmd_models_use)
 
     # ── memory ──
     p_memory = sub.add_parser("memory", help="记忆工具")
@@ -778,13 +833,29 @@ def build_parser() -> argparse.ArgumentParser:
     p_proc_run.add_argument("name", help="流程名称")
     p_proc_run.set_defaults(func=cmd_procedure_run)
 
+    # ── feishu ──
+    p_feishu = sub.add_parser("feishu", help="飞书接入管理")
+    feishu_sub = p_feishu.add_subparsers(dest="feishu_command")
+    p_fs_set = feishu_sub.add_parser("set", help="写入飞书应用凭证")
+    p_fs_set.add_argument("--app-id", default=None, help="App ID")
+    p_fs_set.add_argument("--app-secret", default=None, help="App Secret")
+    p_fs_set.add_argument("--encrypt-key", default=None, help="Encrypt Key (选填)")
+    p_fs_set.set_defaults(func=cmd_feishu_set)
+    p_fs_qr = feishu_sub.add_parser("qr", help="生成扫码接入二维码 (终端)")
+    p_fs_qr.add_argument("--url", default=None, help="自定义 URL (默认机器人 applink)")
+    p_fs_qr.set_defaults(func=cmd_feishu_qr)
+    p_fs_start = feishu_sub.add_parser("start", help="前台启动飞书长连接")
+    p_fs_start.set_defaults(func=cmd_feishu_start)
+    p_fs_status = feishu_sub.add_parser("status", help="查看飞书状态")
+    p_fs_status.set_defaults(func=cmd_feishu_status)
+
     # ── chat ──
     p_chat = sub.add_parser("chat", help="进入交互式终端聊天 (主界面)")
     p_chat.add_argument("message", nargs="?", help="单次消息 (不加则进入交互模式)")
     p_chat.set_defaults(func=cmd_chat)
 
     # ── start ──
-    p_start = sub.add_parser("start", help="启动 LLCode 守护进程 (飞书桥 + Web UI)")
+    p_start = sub.add_parser("start", help="启动 LLCode 守护进程 (飞书桥 + API 服务)")
     p_start.add_argument("--foreground", "-f", action="store_true", help="前台运行 (不 fork 后台进程)")
     p_start.set_defaults(func=cmd_start)
 
@@ -796,10 +867,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_status = sub.add_parser("status", help="显示 LLCode 状态")
     p_status.set_defaults(func=cmd_status)
 
-    # ── ui ── (已移除, Web UI 由 AGY 重新设计)
-    # 保留一个友好的提示
-    # 用户输入 llcode ui 时, argparse 会显示 "argument command: invalid choice"
-    # 这里不再注册, 因为已无前端 UI
+    # ── ui ──
+    p_ui = sub.add_parser("ui", help="启动本地 API 服务")
+    p_ui.set_defaults(func=cmd_ui)
 
     return parser
 
@@ -811,7 +881,7 @@ def main(argv: list[str] | None = None) -> int:
         banner()
         parser.print_help()
         return 0
-    if args.command in ("agents", "memory", "models") and not hasattr(args, "func"):
+    if args.command in ("agents", "memory", "models", "feishu") and not hasattr(args, "func"):
         parser.parse_args([args.command, "--help"])
         return 0
     return args.func(args)

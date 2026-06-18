@@ -58,16 +58,29 @@ PROFILES: dict[str, AgentProfile] = {
 }
 
 
+def _generic_profile(name: str) -> AgentProfile:
+    """为没有内置画像的自定义 agent 生成一个通用画像。"""
+    return AgentProfile(
+        name=name,
+        role=f"自定义子 agent ({name})",
+        strength=["通用任务"],
+        best_for=["明确的代码/文本任务"],
+        avoid_for=[],
+        needs_explicit_prompt=True,
+    )
+
+
 def available_profiles(detected: dict[str, "AgentInfo"]) -> dict[str, AgentProfile]:
     """只返回可被主 agent 非交互调用的 agent 画像。
 
     found=true 只代表本机安装了；non_interactive_ok=true 才代表可以被 runner 调用。
     例如 ZCode 桌面应用能检测到, 但没有标准 CLI, 因此暂不进入派活候选。
+    自定义 agent (不在内置 PROFILES) 会获得一个通用画像。
     """
     out = {}
     for name, info in detected.items():
-        if info.found and info.non_interactive_ok and name in PROFILES:
-            out[name] = PROFILES[name]
+        if info.found and info.non_interactive_ok:
+            out[name] = PROFILES.get(name) or _generic_profile(name)
     return out
 
 

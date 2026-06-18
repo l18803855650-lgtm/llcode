@@ -17,6 +17,31 @@ def new_run_id() -> str:
     return dt.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
 
 
+def log_agent_call(runs_root, *, agent: str, task: str, success: bool,
+                   elapsed: float = 0.0, error: str = "", summary: str = "",
+                   output: str = "", project: str = "") -> None:
+    """把一次子 agent 调用追加到 <runs_root>/agent_calls.jsonl (结构化状态/日志)。"""
+    from ..config import PROJECT_ROOT
+    root = Path(runs_root)
+    if not root.is_absolute():
+        root = PROJECT_ROOT / root
+    root.mkdir(parents=True, exist_ok=True)
+    rec = {
+        "timestamp": dt.datetime.now().isoformat(timespec="seconds"),
+        "agent": agent,
+        "project": project,
+        "status": "completed" if success else "failed",
+        "success": success,
+        "elapsed": round(float(elapsed), 2),
+        "task": task[:600],
+        "summary": summary[:600],
+        "error": error[:600],
+        "output_tail": (output or "")[-1200:],
+    }
+    with (root / "agent_calls.jsonl").open("a", encoding="utf-8") as f:
+        f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+
 def safe_project_name(name: str) -> str:
     cleaned = re.sub(r"[^A-Za-z0-9_.\-\u4e00-\u9fff]+", "-", name.strip())
     return cleaned.strip("-") or "global"

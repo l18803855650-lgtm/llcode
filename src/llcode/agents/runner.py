@@ -15,9 +15,11 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 from rich.console import Console
+
+from .transport import AgentTransport, TransportRequest, TransportResult
 
 console = Console()
 
@@ -86,6 +88,88 @@ DEFAULT_CAPABILITIES: dict[str, list[str]] = {
 }
 
 
+class SubprocessTransport:
+    """Default local shell subprocess transport."""
+
+    def run(
+        self,
+        request: TransportRequest,
+        *,
+        stdin_handle=None,
+        on_chunk: Callable[[str], None] | None = None,
+    ) -> TransportResult:
+        start = time.time()
+        output_parts: list[str] = []
+        error_parts: list[str] = []
+        try:
+            proc = subprocess.Popen(
+                request.command,
+                stdin=stdin_handle if stdin_handle is not None else subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                shell=True,
+                cwd=request.cwd or None,
+                env=request.env or os.environ.copy(),
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+            )
+
+            def drain(stream, sink: list[str], emit: bool = False) -> None:
+                if stream is None:
+                    return
+                try:
+                    for line in iter(stream.readline, ""):
+                        if not line:
+                            break
+                        sink.append(line)
+                        if emit and on_chunk:
+                            on_chunk(line.rstrip("\n"))
+                except Exception as e:  # noqa: BLE001
+                    sink.append(f"\n[stream read failed: {e}]\n")
+
+            stdout_thread = threading.Thread(
+                target=drain,
+                args=(getattr(proc, "stdout", None), output_parts, True),
+                daemon=True,
+            )
+            stderr_thread = threading.Thread(
+                target=drain,
+                args=(getattr(proc, "stderr", None), error_parts, False),
+                daemon=True,
+            )
+            stdout_thread.start()
+            stderr_thread.start()
+            try:
+                proc.wait(timeout=request.timeout)
+                stdout_thread.join(timeout=1)
+                stderr_thread.join(timeout=1)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+                stdout_thread.join(timeout=1)
+                stderr_thread.join(timeout=1)
+                return TransportResult(
+                    returncode=-1,
+                    stdout="".join(output_parts),
+                    stderr="".join(error_parts),
+                    elapsed=time.time() - start,
+                    timed_out=True,
+                    error=f"超时 ({request.timeout}s) 已终止",
+                )
+            return TransportResult(
+                returncode=getattr(proc, "returncode", 0) or 0,
+                stdout="".join(output_parts),
+                stderr="".join(error_parts),
+                elapsed=time.time() - start,
+            )
+        except FileNotFoundError as e:
+            return TransportResult(returncode=127, elapsed=time.time() - start, error=str(e))
+        except Exception as e:  # noqa: BLE001
+            return TransportResult(returncode=1, elapsed=time.time() - start, error=str(e))
+
+
 def adapter_for(
     agent: str,
     *,
@@ -107,8 +191,23 @@ def adapter_for(
     )
 
 
+def _needs_prompt_file(prompt: str) -> bool:
+    """Multi-line prompts or prompts with shell metacharacters cannot be safely
+    placed on a Windows cmd line; route them through a temp file instead."""
+    if "\n" in prompt or "\r" in prompt:
+        return True
+    # cmd.exe metacharacters that break shell=True command lines
+    if any(ch in prompt for ch in ('&', '|', '<', '>', '^', '%', '`')):
+        return True
+    return len(prompt) > 6000
+
+
 def _quote_prompt(prompt: str) -> str:
-    """Quote a prompt for Windows shell command templates."""
+    """Quote a prompt for Windows shell command templates.
+
+    Escapes embedded double-quotes; metacharacters/newlines are handled by the
+    temp-file fallback in run_adapter, so plain quoting is enough here.
+    """
     return '"' + prompt.replace('"', '\\"') + '"'
 
 
@@ -136,6 +235,7 @@ def run_adapter(
     prompt: str,
     *,
     on_chunk: Callable[[str], None] | None = None,
+    transport: AgentTransport | None = None,
 ) -> AgentRunResult:
     """Call a configured subprocess adapter."""
     if not adapter.command:
@@ -149,83 +249,62 @@ def run_adapter(
 
     tmpdir = Path(tempfile.gettempdir()) / "llcode"
     tmpdir.mkdir(parents=True, exist_ok=True)
-    outfile = tmpdir / f"{adapter.name}_{int(time.time() * 1000)}.out"
+    stamp = int(time.time() * 1000)
+    outfile = tmpdir / f"{adapter.name}_{stamp}.out"
 
-    filled = adapter.command.format(
-        prompt=_quote_prompt(prompt),
-        outfile=str(outfile),
-    )
+    # 多行 / 含 shell 元字符 / 超长的 prompt 无法安全地放进 Windows cmd 命令行,
+    # 改为写入临时文件并通过 stdin 喂给子 agent (codex/claude/opencode 均支持读 stdin)。
+    use_stdin = _needs_prompt_file(prompt)
+    prompt_file: Path | None = None
+    stdin_handle: Any = subprocess.DEVNULL
+    if use_stdin:
+        prompt_file = tmpdir / f"{adapter.name}_{stamp}.prompt.txt"
+        prompt_file.write_text(prompt, encoding="utf-8")
+        filled = adapter.command.format(prompt="", outfile=str(outfile)).rstrip()
+        stdin_handle = open(prompt_file, "r", encoding="utf-8")  # noqa: SIM115
+    else:
+        filled = adapter.command.format(prompt=_quote_prompt(prompt), outfile=str(outfile))
 
     console.print(f"[dim]-> 调用 {adapter.name}...[/dim]")
     start = time.time()
-    output_parts: list[str] = []
-    error_parts: list[str] = []
     env = os.environ.copy()
     env.update(adapter.env)
 
     try:
-        proc = subprocess.Popen(
-            filled,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            shell=True,
-            cwd=adapter.cwd or None,
-            env=env,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            bufsize=1,
+        tr = (transport or SubprocessTransport()).run(
+            TransportRequest(
+                command=filled,
+                cwd=adapter.cwd or "",
+                env=env,
+                timeout=adapter.timeout,
+            ),
+            stdin_handle=stdin_handle,
+            on_chunk=on_chunk,
         )
-        def drain(stream, sink: list[str], emit: bool = False) -> None:
-            if stream is None:
-                return
-            try:
-                for line in iter(stream.readline, ""):
-                    if not line:
-                        break
-                    sink.append(line)
-                    if emit and on_chunk:
-                        on_chunk(line.rstrip("\n"))
-            except Exception as e:  # noqa: BLE001
-                sink.append(f"\n[stream read failed: {e}]\n")
-
-        stdout_thread = threading.Thread(
-            target=drain,
-            args=(getattr(proc, "stdout", None), output_parts, True),
-            daemon=True,
-        )
-        stderr_thread = threading.Thread(
-            target=drain,
-            args=(getattr(proc, "stderr", None), error_parts, False),
-            daemon=True,
-        )
-        stdout_thread.start()
-        stderr_thread.start()
-        try:
-            proc.wait(timeout=adapter.timeout)
-            stdout_thread.join(timeout=1)
-            stderr_thread.join(timeout=1)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait()
-            stdout_thread.join(timeout=1)
-            stderr_thread.join(timeout=1)
+        if tr.timed_out:
             return AgentRunResult(
                 agent=adapter.name,
                 success=False,
-                output="".join(output_parts),
-                elapsed=time.time() - start,
-                error=f"超时 ({adapter.timeout}s) 已终止",
+                output=tr.stdout,
+                elapsed=tr.elapsed,
+                error=tr.error,
             )
+        if tr.error:
+            return AgentRunResult(agent=adapter.name, success=False, elapsed=tr.elapsed, error=f"调用异常: {tr.error}")
     except FileNotFoundError:
         return AgentRunResult(agent=adapter.name, success=False, error=f"{adapter.name} 未安装或不在 PATH")
     except Exception as e:  # noqa: BLE001
         return AgentRunResult(agent=adapter.name, success=False, error=f"调用异常: {e}")
+    finally:
+        if use_stdin and hasattr(stdin_handle, "close"):
+            try:
+                stdin_handle.close()
+            except Exception:  # noqa: BLE001
+                pass
 
-    elapsed = time.time() - start
-    raw = "".join(output_parts)
-    err = "".join(error_parts)
+    elapsed = tr.elapsed
+    raw = tr.stdout
+    err = tr.stderr
     summary, artifacts, success = _parse_output(adapter.name, raw, outfile, err)
 
     return AgentRunResult(

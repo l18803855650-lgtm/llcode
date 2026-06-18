@@ -17,6 +17,7 @@ from rich.table import Table
 from rich.text import Text
 from rich import box
 
+from . import __version__
 from .config import Config
 from .memory import MemoryStore
 from .orchestrator import MainAgent, TurnResult
@@ -140,7 +141,7 @@ def interactive_chat(config: Config) -> int:
     model_info = f"{provider.name}/{agent.model}" if provider else "(codex 本地)"
     console.print()
     console.print(Panel.fit(
-        f"[bold cyan]LLCode v0.5[/bold cyan] — 个人 Agent 调度中心\n"
+        f"[bold cyan]LLCode v{__version__}[/bold cyan] — 个人 Agent 调度中心\n"
         f"[dim]项目:[/dim] {memory.core.current_project}\n"
         f"[dim]后端:[/dim] {agent.backend}  [dim]模型:[/dim] {model_info}\n"
         f"[dim]模式:[/dim] {agent.mode}  [dim]审批:[/dim] {config.orchestrator.approval_mode}\n"

@@ -1,7 +1,7 @@
-"""LLCode 桌面启动器 — 双击运行 Web 控制台。
+"""LLCode 桌面启动器。
 
 打包后:
-  llcode.exe          → 双击打开 Web UI (本文件)
+  llcode.exe          → 双击进入交互式聊天 (本文件)
   llcode.exe chat ... → CLI 模式 (走 cli.main)
 
 开发模式:
@@ -30,12 +30,6 @@ def _ensure_data_dirs(root: Path) -> None:
         (root / d).mkdir(parents=True, exist_ok=True)
 
 
-def _open_browser(url: str) -> None:
-    """在浏览器中打开 URL。"""
-    import webbrowser
-    webbrowser.open(url)
-
-
 def main() -> int:
     """桌面入口: 无参数 → 交互式聊天; 有参数 → CLI。"""
     root = _project_root()
@@ -48,12 +42,13 @@ def main() -> int:
         return cli_main()
 
     # 无参数: 启动交互式聊天
+    from llcode import __version__
     from llcode.config import load_config
     from llcode.tui import interactive_chat
 
     cfg = load_config()
     print()
-    print("  LLCode v0.5 — 个人 Agent 调度中心")
+    print(f"  LLCode v{__version__} — 个人 Agent 调度中心")
     print("  输入 /help 查看命令")
     print()
 

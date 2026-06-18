@@ -4,7 +4,7 @@
 下次自动匹配和执行——就像开源项目的"菜谱"。
 
 存储: markdown (人类可读可编辑) + index.jsonl (快速检索)。
-触发: 向量匹配用户请求 (复用 embedder, 阈值 0.5+)。
+触发: 向量匹配用户请求 (复用 embedder, MATCH_THRESHOLD=0.4)。
 执行: ProcedureSteps → SubTask → DAG。
 """
 from __future__ import annotations
@@ -18,6 +18,9 @@ from typing import Any, Callable
 from .embedder import embed_text, cosine_similarity, DEFAULT_DIM
 
 logger = logging.getLogger(__name__)
+
+# 向量匹配阈值 (低于此分的不视为匹配)
+MATCH_THRESHOLD = 0.4
 
 
 def _now_iso() -> str:
@@ -147,7 +150,7 @@ class ProcedureStore:
         scored = []
         for name, vec in candidates:
             sim = cosine_similarity(query_vec, vec)
-            if sim >= 0.4:  # 阈值
+            if sim >= MATCH_THRESHOLD:
                 scored.append((proc_map[name], sim))
 
         scored.sort(key=lambda x: x[1], reverse=True)
@@ -306,9 +309,14 @@ class ProcedureStore:
                     in_triggers = False
                     continue
                 if line.strip().startswith("- `"):
-                    pat = line.strip().strip("- `").rstrip("`").strip()
-                    if pat:
-                        trigger_patterns.append(pat)
+                    # 提取 - `pattern` 中的 pattern
+                    content = line.strip()
+                    s = content.find("`") + 1
+                    e = content.rfind("`")
+                    if 0 < s < e:
+                        pat = content[s:e].strip()
+                        if pat:
+                            trigger_patterns.append(pat)
                 continue
 
             if in_steps:

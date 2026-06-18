@@ -83,6 +83,8 @@ class OrchestratorConfig:
     planning_mode: str = "refine"  # refine | raw
     # v0.5: 权限审批模式 (auto=读放行写审批 | on_write=修改就审批 | always=步步审批)
     approval_mode: str = "auto"  # auto | on_write | always
+    # v0.6: 思考强度 (空=不传; 支持 minimal | low | medium | high, 仅部分模型生效)
+    reasoning_effort: str = ""
 
 
 # ── 运行时配置 ────────────────────────────────────────────
@@ -116,6 +118,8 @@ class UiConfig:
     host: str = "127.0.0.1"
     port: int = 8765
     open_browser: bool = True
+    auth_token: str = ""
+    csrf_enabled: bool = True
 
 
 # ── 顶层配置 ──────────────────────────────────────────────
@@ -175,6 +179,29 @@ def _load_yaml(path: Path) -> dict[str, Any]:
     with path.open("r", encoding="utf-8") as f:
         data = yaml.safe_load(f) or {}
     return data if isinstance(data, dict) else {}
+
+
+def reasoning_levels_for(model: str) -> list[str]:
+    """返回某个模型支持的思考强度等级 (空列表=不支持 reasoning_effort, 只用默认)。
+
+    不同提供商/模型差异很大, 这里按模型名做合理映射:
+    - GPT-5 系列: minimal/low/medium/high
+    - OpenAI o 系列 (o1/o3/o4): low/medium/high
+    - GLM 思考型 (glm-4.6 / glm-z / glm-5 thinking): low/medium/high
+    - DeepSeek-Reasoner / R1、QwQ 等: 始终思考, 无强度档 → []
+    - 其它: []
+    """
+    import re as _re
+    m = (model or "").lower()
+    if "gpt-5" in m or "gpt5" in m:
+        return ["minimal", "low", "medium", "high"]
+    if _re.match(r"^o[1345](\b|[-_])", m) or "-o3" in m or "-o1" in m or "o4-mini" in m:
+        return ["low", "medium", "high"]
+    if any(k in m for k in ["glm-4.6", "glm-z", "glm-5", "glm-4.5"]):
+        return ["low", "medium", "high"]
+    if any(k in m for k in ["deepseek-reasoner", "deepseek-r1", "qwq", "qwen3-thinking"]):
+        return []  # 始终思考, 无强度档
+    return []
 
 
 def is_real_llm_api_key(value: str) -> bool:
@@ -260,6 +287,7 @@ def load_config(explicit_path: str | None = None) -> Config:
         main_provider=orch.get("main_provider", cfg.orchestrator.main_provider),
         planning_mode=orch.get("planning_mode", cfg.orchestrator.planning_mode),
         approval_mode=orch.get("approval_mode", cfg.orchestrator.approval_mode),
+        reasoning_effort=orch.get("reasoning_effort", cfg.orchestrator.reasoning_effort),
     )
 
     # ── 运行时 ──
@@ -294,6 +322,8 @@ def load_config(explicit_path: str | None = None) -> Config:
         host=ui.get("host", cfg.ui.host),
         port=int(ui.get("port", cfg.ui.port)),
         open_browser=bool(ui.get("open_browser", cfg.ui.open_browser)),
+        auth_token=os.environ.get("LLCODE_UI_TOKEN", ui.get("auth_token", cfg.ui.auth_token)),
+        csrf_enabled=bool(ui.get("csrf_enabled", cfg.ui.csrf_enabled)),
     )
 
     return cfg
@@ -336,12 +366,21 @@ def test_llm_connection(provider: LLMProvider) -> tuple[bool, str]:
         return False, f"[{provider.name}] ❌ 连接失败: {e}"
 
 
-def save_provider_to_config(provider: LLMProvider, config_path: str | None = None) -> Path:
-    """把一个提供商写入 config/local.yaml (追加或覆盖)。"""
+def _local_config_path(config_path: str | None = None) -> Path:
     target = Path(config_path) if config_path else CONFIG_DIR / "local.yaml"
     if not target.is_absolute():
         target = PROJECT_ROOT / target
+    return target
 
+
+def _write_local_config(data: dict[str, Any], target: Path) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(yaml.safe_dump(data, allow_unicode=True, sort_keys=False), encoding="utf-8")
+
+
+def save_provider_to_config(provider: LLMProvider, config_path: str | None = None) -> Path:
+    """把一个提供商写入 config/local.yaml (追加或覆盖)。"""
+    target = _local_config_path(config_path)
     existing = _load_yaml(target)
     providers = existing.get("providers") or {}
     providers[provider.name] = {
@@ -351,7 +390,86 @@ def save_provider_to_config(provider: LLMProvider, config_path: str | None = Non
         "max_tokens": provider.max_tokens,
     }
     existing["providers"] = providers
+    _write_local_config(existing, target)
+    return target
 
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(yaml.safe_dump(existing, allow_unicode=True, sort_keys=False), encoding="utf-8")
+
+def remove_provider_from_config(name: str, config_path: str | None = None) -> Path:
+    """从 config/local.yaml 删除一个提供商。"""
+    target = _local_config_path(config_path)
+    existing = _load_yaml(target)
+    providers = existing.get("providers") or {}
+    if name in providers:
+        del providers[name]
+        existing["providers"] = providers
+    # 如果删除的是当前活跃提供商, 清空 main_provider
+    orch = existing.get("orchestrator") or {}
+    if orch.get("main_provider") == name:
+        orch["main_provider"] = ""
+        existing["orchestrator"] = orch
+    _write_local_config(existing, target)
+    return target
+
+
+def set_orchestrator_setting(key: str, value: Any, config_path: str | None = None) -> Path:
+    """更新 orchestrator 下的某个设置 (如 main_provider / approval_mode / main_backend)。"""
+    allowed = {
+        "main_provider", "main_backend", "main_local_agent",
+        "default_mode", "planning_mode", "approval_mode", "max_concurrency",
+        "reasoning_effort",
+    }
+    if key not in allowed:
+        raise ValueError(f"unsupported orchestrator setting: {key}")
+    target = _local_config_path(config_path)
+    existing = _load_yaml(target)
+    orch = existing.get("orchestrator") or {}
+    orch[key] = value
+    existing["orchestrator"] = orch
+    _write_local_config(existing, target)
+    return target
+
+
+def add_agent_to_config(name: str, command: str, timeout: int = 300,
+                        cwd: str = "", config_path: str | None = None) -> Path:
+    """新增/更新一个自定义子 agent 的调用命令。"""
+    target = _local_config_path(config_path)
+    existing = _load_yaml(target)
+    agents = existing.get("agents") or {}
+    entry = agents.get(name) if isinstance(agents.get(name), dict) else {}
+    entry["command"] = command
+    entry["timeout"] = int(timeout)
+    if cwd:
+        entry["cwd"] = cwd
+    agents[name] = entry
+    existing["agents"] = agents
+    _write_local_config(existing, target)
+    return target
+
+
+def remove_agent_from_config(name: str, config_path: str | None = None) -> Path:
+    """删除一个自定义子 agent (仅删 local.yaml 中的条目)。"""
+    target = _local_config_path(config_path)
+    existing = _load_yaml(target)
+    agents = existing.get("agents") or {}
+    if name in agents:
+        del agents[name]
+        existing["agents"] = agents
+        _write_local_config(existing, target)
+    return target
+
+
+def update_feishu_config(updates: dict[str, Any], config_path: str | None = None) -> Path:
+    """更新 config/local.yaml 中的 feishu 字段 (合并写入)。"""
+    allowed = {
+        "app_id", "app_secret", "encrypt_key", "verification_token",
+        "domain", "enabled", "auto_reply", "project", "mode", "scopes",
+    }
+    target = _local_config_path(config_path)
+    existing = _load_yaml(target)
+    feishu = existing.get("feishu") or {}
+    for k, v in updates.items():
+        if k in allowed:
+            feishu[k] = v
+    existing["feishu"] = feishu
+    _write_local_config(existing, target)
     return target

@@ -3,8 +3,8 @@
 L1 Core (工作记忆):   始终注入主 agent 上下文, 容量小, 当前项目+核心偏好
 L2 Episodic (情景):   带时间戳的事件流, 每次重要交互存一条
 L3 Semantic (语义):   从 L2 提炼的稳定事实/偏好 (三元组)
-L4 Procedural (程序): 可复用流程 (Phase 3 实现)
-Sleep-time (整理):    后台把 L2 提炼到 L3、去重、遗忘 (Phase 3 实现)
+L4 Procedural (程序): 可复用流程 (procedure.py)
+Sleep-time (整理):    后台把 L2 提炼到 L3、去重、遗忘 (未实现)
 
 Phase 0: L1/L2/L3 + 关键词召回。
 Phase 1: 向量召回 (hash embedding, 零依赖)。
@@ -52,6 +52,7 @@ class EpisodicEvent:
     # 检索辅助
     text: str = ""  # 用于匹配的文本 (拼接各字段)
     embedding: list[float] | None = None  # 向量 (Phase 3 接入)
+    session: str = ""  # 会话标识 (用于按会话归档 L2)
 
 
 @dataclass
@@ -154,6 +155,7 @@ class MemoryStore:
         action: str,
         result: str,
         success: bool = True,
+        session: str = "",
     ) -> EpisodicEvent:
         ev = EpisodicEvent(
             id=self._gen_id(project, user_message),
@@ -167,6 +169,7 @@ class MemoryStore:
             text=f"{user_message}\n{action}\n{result}",
             # Phase 1: 写入时自动算向量
             embedding=embed_text(f"{user_message} {action} {result}"),
+            session=session,
         )
         with self._episodic_path.open("a", encoding="utf-8") as f:
             f.write(json.dumps(asdict(ev), ensure_ascii=False) + "\n")
@@ -228,7 +231,7 @@ class MemoryStore:
 
         Phase 1: hash embedding + 关键词混合打分。
         - 向量权重 0.7, 关键词权重 0.3
-        - 老数据无 embedding 的自动补算 (延迟)
+        - 老数据无 embedding 的自动补算并持久化回写 (一次性, 后续 O(1))
         - 完全无 embedding 字段时降级到纯关键词 (向后兼容)
         """
         facts = self._load_all_facts()
@@ -255,10 +258,16 @@ class MemoryStore:
                     relevant_facts.append(f)
         # 2) 按 query 相关性补充排序其它事实
         others = [f for f in facts if f not in relevant_facts]
-        # 给没向量的事实补算向量 (懒计算)
-        for f in others:
-            if f.embedding is None:
+        # 给没向量的事实补算向量并持久化回写
+        facts_to_flush = [
+            f for f in others if f.embedding is None
+        ] + [
+            f for f in relevant_facts if f.embedding is None
+        ]
+        if facts_to_flush:
+            for f in facts_to_flush:
                 f.embedding = embed_text(f"{f.subject} {f.relation} {f.obj}")
+            self._flush_facts(facts)
         others.sort(
             key=lambda f: _hybrid(f"{f.subject} {f.relation} {f.obj}", f.embedding),
             reverse=True,
@@ -270,10 +279,12 @@ class MemoryStore:
             scoped = [e for e in events if e.project == project]
         else:
             scoped = events
-        # 给没向量的事件补算
-        for e in scoped:
-            if e.embedding is None:
+        # 给没向量的事件补算并持久化回写
+        events_to_flush = [e for e in scoped if e.embedding is None]
+        if events_to_flush:
+            for e in events_to_flush:
                 e.embedding = embed_text(e.text)
+            self._flush_events(events)
         scoped = list(scoped)
         scoped.sort(
             key=lambda e: (_hybrid(e.text, e.embedding), e.timestamp),
@@ -286,6 +297,24 @@ class MemoryStore:
             "events": recent_events,
             "core_text": self.render_core_for_prompt(),
         }
+
+    def _flush_events(self, all_events: list[EpisodicEvent]) -> None:
+        """把事件列表整体回写到 episodic.jsonl (保留已补算的 embedding)。"""
+        try:
+            with self._episodic_path.open("w", encoding="utf-8") as f:
+                for e in all_events:
+                    f.write(json.dumps(asdict(e), ensure_ascii=False) + "\n")
+        except OSError as e:
+            logger.debug(f"episodic 回写失败: {e}")
+
+    def _flush_facts(self, all_facts: list[SemanticFact]) -> None:
+        """把事实列表整体回写到 semantic.jsonl (保留已补算的 embedding)。"""
+        try:
+            with self._semantic_path.open("w", encoding="utf-8") as f:
+                for fac in all_facts:
+                    f.write(json.dumps(asdict(fac), ensure_ascii=False) + "\n")
+        except OSError as e:
+            logger.debug(f"semantic 回写失败: {e}")
 
     def render_recall_for_prompt(self, query: str, project: str | None = None, top_k: int = 8) -> str:
         r = self.recall(query, project, top_k)

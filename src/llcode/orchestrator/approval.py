@@ -48,6 +48,9 @@ class ApprovalPolicy:
     同一 agent + 任务类型不再弹审批。
     """
 
+    # Class-level hook to redirect approvals (e.g. to the API approval queue)
+    web_callback = None
+
     def __init__(self, mode: ApprovalMode = "auto"):
         self.mode = mode
         # session 级别已批准的 (agent, task_prefix) 集合
@@ -72,6 +75,16 @@ class ApprovalPolicy:
         key = self._session_key(agent, task_desc)
         if key in self._session_approvals:
             return ApprovalDecision(action="allow_session", reason="已在本会话中批准")
+
+        # If a web callback is set, redirect there
+        if self.web_callback is not None:
+            try:
+                res = self.web_callback(agent, task_desc)
+                if res.action == "allow_session":
+                    self._session_approvals.add(key)
+                return res
+            except Exception as e:
+                logger.error(f"Web approval callback failed: {e}. Falling back to CLI.")
 
         console.print()
         console.print(Panel(

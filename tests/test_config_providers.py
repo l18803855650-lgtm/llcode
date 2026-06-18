@@ -327,9 +327,23 @@ class TestCLIParserModels:
         assert args.command == "status"
 
 def test_ui_aliases_to_start():
-    """ui 命令已移除 (Web UI 由 AGY 重新设计)。"""
-    import pytest
+    """ui 命令已被重新添加。"""
     from llcode.cli import build_parser
     parser = build_parser()
-    with pytest.raises(SystemExit):
-        parser.parse_args(["ui"])
+    args = parser.parse_args(["ui"])
+    assert args.command == "ui"
+
+
+def test_init_uses_example_config_template(tmp_path):
+    from llcode.cli import cmd_init
+    from argparse import Namespace
+
+    target = tmp_path / "local.yaml"
+    code = cmd_init(Namespace(path=str(target), force=False))
+
+    assert code == 0
+    generated = yaml.safe_load(target.read_text(encoding="utf-8"))
+    example = _load_yaml(CONFIG_DIR / "config.example.yaml")
+    assert generated["agents"]["codex"]["command"] == example["agents"]["codex"]["command"]
+    assert generated["orchestrator"]["planning_mode"] == example["orchestrator"]["planning_mode"]
+    assert "reasoning_effort" in generated["orchestrator"]

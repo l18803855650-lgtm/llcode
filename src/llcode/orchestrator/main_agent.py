@@ -17,163 +17,41 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from openai import OpenAI
 from rich.console import Console
 from rich.panel import Panel
-from rich.prompt import Prompt
-from rich.table import Table
 
 from ..config import Config, LLMProvider, is_real_llm_api_key
 from ..context_compress import compress_history, count_tokens
 from ..memory import MemoryStore, SemanticFact
 from ..memory.procedure import Procedure, ProcedureStore
+from ..session import SessionStore, Conversation
 from ..agents import (
     AgentInfo,
     AgentProfile,
     adapter_for,
     run_adapter,
     available_profiles,
+    apply_custom_agents,
     AgentRunResult,
 )
-from .dag import SubTask, TaskStatus, execute_plan
-from .planner import PlanRefinement, refine_plan, suggest_fallback_agent, validate_plan_rules
 from .approval import ApprovalPolicy
+from .runlog import log_agent_call
+from .tools import build_tool_schemas, handle_tool_call
+from .builtin_tools import BuiltinToolContext, BuiltinToolExecutor
+from .plan_runner import PlanRunner
 
 console = Console()
 logger = logging.getLogger(__name__)
 
 
 def _build_tools(agent_names: list[str]) -> list[dict[str, Any]]:
-    """根据可用 agent 动态构建 TOOLS 列表。"""
-    agent_enum = agent_names or ["codex", "claude", "zcode", "antigravity"]
-    agent_desc = " / ".join(agent_enum)
-
-    tools: list[dict[str, Any]] = [
-        {
-            "type": "function",
-            "function": {
-                "name": "reply",
-                "description": "直接回复用户。用于闲聊、问答、或任务完成后给用户总结。",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "text": {"type": "string", "description": "要回复给用户的完整内容"},
-                    },
-                    "required": ["text"],
-                },
-            },
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "dispatch",
-                "description": "把一个任务派给某个子 agent 执行。一次只派一个 agent 一个任务。",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "agent": {
-                            "type": "string",
-                            "description": f"目标子 agent 名: {agent_desc}",
-                            "enum": agent_enum,
-                        },
-                        "task": {
-                            "type": "string",
-                            "description": "给子 agent 的清晰、自包含的任务描述(不是给用户的,是给干活 agent 的)",
-                        },
-                        "reason": {
-                            "type": "string",
-                            "description": "为什么选这个 agent (一句话, 给用户看)",
-                        },
-                    },
-                    "required": ["agent", "task", "reason"],
-                },
-            },
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "plan_tasks",
-                "description": "把复合任务拆成多个子任务, 每个子任务指定 agent 和依赖关系。系统会自动优化计划(agent匹配度/依赖/粒度)再执行。",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "tasks": {
-                            "type": "array",
-                            "description": "子任务列表",
-                            "items": {
-                                "type": "object",
-                                "properties": {
-                                    "id": {"type": "string", "description": "唯一 id (如 t1, t2)"},
-                                    "name": {"type": "string", "description": "任务名称"},
-                                    "description": {"type": "string", "description": "给子 agent 的清晰任务描述"},
-                                    "agent": {"type": "string", "description": f"子 agent 名: {agent_desc}", "enum": agent_enum},
-                                    "depends_on": {"type": "array", "items": {"type": "string"}, "description": "前置任务 id"},
-                                    "max_retries": {"type": "integer", "description": "最大重试次数(含首次, 1=不重试, 默认1)", "default": 1},
-                                    "fallback_agent": {"type": "string", "description": "重试全部失败后换这个 agent (空=不换, 系统也会自动建议)", "default": ""},
-                                },
-                                "required": ["id", "name", "description", "agent", "depends_on"],
-                            },
-                        },
-                        "reasoning": {
-                            "type": "string",
-                            "description": "为什么这样分工(给用户看)",
-                        },
-                    },
-                    "required": ["tasks", "reasoning"],
-                },
-            },
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "remember",
-                "description": "把一条稳定的事实或偏好写进长期记忆。",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "subject": {"type": "string", "description": "主体, 如 user / 项目名"},
-                        "relation": {"type": "string", "description": "关系, 如 偏好/技术栈/环境"},
-                        "obj": {"type": "string", "description": "客体/值"},
-                    },
-                    "required": ["subject", "relation", "obj"],
-                },
-            },
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "set_project",
-                "description": "切换或新建当前正在做的项目(更新工作记忆)。",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "name": {"type": "string", "description": "项目名"},
-                        "brief": {"type": "string", "description": "一句话项目简介"},
-                    },
-                    "required": ["name", "brief"],
-                },
-            },
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "run_procedure",
-                "description": "执行一个已保存的可复用流程(L4程序记忆)。如果你觉得用户请求匹配了某个已有流程, 就用这个执行。",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "name": {"type": "string", "description": "流程名称 (如 '部署 FastAPI')"},
-                        "reason": {"type": "string", "description": "为什么选这个流程 (给用户看)"},
-                    },
-                    "required": ["name", "reason"],
-                },
-            },
-        },
-    ]
-    return tools
+    """根据可用 agent 动态构建 TOOLS 列表 (委托给 tools.build_tool_schemas)。"""
+    return build_tool_schemas(agent_names)
 
 
 # ── 默认 TOOLS (向后兼容) ─────────────────────────────────────
@@ -203,12 +81,17 @@ SYSTEM_PROMPT_TEMPLATE = """你是 LLCode 的主 Agent — 一个调度员 + 记
 ## 当前记忆背景
 {memory}
 
+## 你自己的工具 (简单任务自己干, 别动不动就派子 agent)
+- run_command: 直接在本机跑命令(运行代码、截图、看系统、装包、git 等)。
+- read_file / write_file / list_dir: 直接读写本机文件、看目录。
+- 简单代码/脚本你可以自己 write_file 再 run_command 运行, 不需要 codex。
+- 只有"大型/多步/需要深度改代码库"的任务才 dispatch 给 codex; 模糊需求先派 claude 出方案。
+
 ## 工作方式
-- 收到用户消息后, 先想清楚: 这是要我(reply)还是要派活(dispatch/plan_tasks)?
-- 单任务 -> dispatch 直接派
-- 复合任务(多步) -> plan_tasks 拆计划, 系统会按 DAG 并行/串行执行
-- 派活后, 把子 agent 的产出用 reply 总结成用户能懂的话。
-- 同一条消息里你可以调用多个工具(比如先 remember 再 dispatch), 但 dispatch 同一时刻只派一个。
+- 收到用户消息后, 先想清楚: 自己用工具就能搞定吗? 能就自己干(run_command/read_file/write_file)。
+- 需要专业编码能力的复杂任务 -> dispatch 给 codex; 复合多步 -> plan_tasks 拆 DAG。
+- 干完后, 用 reply 把结果总结成用户能懂的话。
+- 同一条消息里可以连续调用多个工具(先 read_file 看, 再 write_file 写, 再 run_command 跑)。
 """
 
 
@@ -223,16 +106,22 @@ class TurnResult:
     project_changed: tuple[str, str] | None = None  # (name, brief)
     dag_result: Any = None  # ExecutionResult
     backend: str = ""
+    reasoning: str = ""  # 模型思考过程 (若提供 reasoning_content)
 
 
 class MainAgent:
     """主 Agent。薄、无状态, 状态全在 MemoryStore 里。"""
 
-    def __init__(self, config: Config, memory: MemoryStore, detected: dict[str, AgentInfo]):
+    def __init__(self, config: Config, memory: MemoryStore, detected: dict[str, AgentInfo],
+                 session_store: SessionStore | None = None):
         self.config = config
         self.memory = memory
-        self.detected = detected
-        self.profiles = available_profiles(detected)
+        # 会话持久化 (可选; 传 None 则不落盘)
+        self.session_store = session_store
+        self._conversation: Conversation | None = None
+        # 合并配置里的自定义 agent (开源用户可登记本机任意 CLI agent)
+        self.detected = apply_custom_agents(dict(detected), config.agents)
+        self.profiles = available_profiles(self.detected)
         self.mode = config.orchestrator.default_mode  # auto / manual
         # 动态构建 tools (agent 枚举跟随可用画像)
         self.tools = _build_tools(list(self.profiles.keys()))
@@ -241,19 +130,50 @@ class MainAgent:
         self._last_user_message: str = ""  # 最近一条用户消息 (供 refine_plan 用)
         self._procedure_store: ProcedureStore | None = None  # L4 程序记忆 (懒加载)
         self.approval = ApprovalPolicy(mode=config.orchestrator.approval_mode)
-        self.backend = self._select_backend()
+        # v0.6: 思考强度 / Plan 模式 / 打断
+        self.reasoning_effort: str = config.orchestrator.reasoning_effort or ""
+        self._plan_mode: bool = False
+        self.cancel_event = threading.Event()
+        self._last_prompt_tokens: int = 0  # 最近一次 LLM 调用的真实上下文 token 数
+        # 会话标识 (新会话时重置, 用于记忆按会话归档)
+        import uuid
+        self.session_id: str = uuid.uuid4().hex[:12]
         self.client: OpenAI | None = None
         self.model: str = ""
+        self._provider_name: str = ""
+        self._plan_runner = PlanRunner(self)
+        self.backend = self._select_backend()
+        self._init_client()
+
+    def _init_client(self) -> None:
+        """根据当前 config 初始化 LLM client / 后端 (不动对话历史)。"""
+        self.backend = self._select_backend()
+        self.client = None
+        self.model = ""
+        self._provider_name = ""
         if self.backend == "llm":
-            provider = config.active_provider()
+            provider = self.config.active_provider()
             assert provider is not None, "active_provider() returned None but backend is llm"
             self.model = provider.model
+            self._provider_name = provider.name
             self.client = OpenAI(api_key=provider.api_key, base_url=provider.base_url)
         elif not self.backend:
             raise ValueError(
                 "未配置可用主 Agent。请配置 llm.api_key 或添加 LLM 提供商 (llcode models add), "
                 "或安装可非交互运行的本地 codex。"
             )
+
+    def rebind(self, config: Config, detected: dict[str, AgentInfo] | None = None) -> None:
+        """配置变更 (如切换模型/提供商/设置) 后热重绑, 保留对话历史与会话标识。"""
+        self.config = config
+        if detected is not None:
+            self.detected = apply_custom_agents(dict(detected), config.agents)
+            self.profiles = available_profiles(self.detected)
+            self.tools = _build_tools(list(self.profiles.keys()))
+        self.mode = config.orchestrator.default_mode
+        self.approval.mode = config.orchestrator.approval_mode
+        self.reasoning_effort = config.orchestrator.reasoning_effort or ""
+        self._init_client()
 
     def _select_backend(self) -> str:
         requested = (self.config.orchestrator.main_backend or "auto").lower()
@@ -359,11 +279,210 @@ class MainAgent:
         if proc_text:
             memory_text += f"\n{proc_text}"
 
-        return SYSTEM_PROMPT_TEMPLATE.format(profiles=profiles_text, memory=memory_text)
+        prompt = SYSTEM_PROMPT_TEMPLATE.format(profiles=profiles_text, memory=memory_text)
+        if self._plan_mode:
+            prompt += (
+                "\n\n## ⚠ 当前是 Plan 模式 (只读规划)\n"
+                "- 只做分析、方案与计划, 用 reply 输出清晰的执行计划。\n"
+                "- 不要 dispatch 会修改文件/执行命令的任务; 如需说明步骤, 写在 reply 里。\n"
+                "- 可以派只读分析类任务, 但禁止任何写操作。\n"
+            )
+        return prompt
 
-    def chat(self, user_message: str, on_chunk=None) -> TurnResult:
-        """处理用户一条消息, 返回这轮的结果。"""
+    def restore_conversation(self, store: SessionStore, conversation_id: str) -> bool:
+        """Switch to a persisted conversation without allocating a new session."""
+        from ..session.restore import restore_conversation
+
+        return restore_conversation(self, store, conversation_id)
+
+    def reset_session(self) -> None:
+        """开启新会话: 清空对话历史与会话级审批 (长期记忆保留)。"""
+        import uuid
+        self.history = []
+        self.approval.reset_session()
+        self.cancel_event.clear()
+        self._last_user_message = ""
+        self.session_id = uuid.uuid4().hex[:12]
+        self._conversation = None
+        # 创建新的持久会话
+        if self.session_store:
+            provider_name = self._provider_name or ""
+            self._conversation = self.session_store.create_conversation(
+                session_id=self.session_id,
+                provider=provider_name,
+                model=self.model,
+                backend=self.backend,
+            )
+
+    def _ensure_conversation(self) -> None:
+        """确保当前有持久会话实例。"""
+        if self.session_store and self._conversation is None:
+            provider_name = self._provider_name or ""
+            self._conversation = self.session_store.create_conversation(
+                session_id=self.session_id,
+                provider=provider_name,
+                model=self.model,
+                backend=self.backend,
+            )
+
+    def _persist_message(self, role: str, content: str, **extra) -> None:
+        """保存一条消息到持久存储。"""
+        if not self.session_store or not self._conversation:
+            return
+        self._ensure_conversation()
+        if self._conversation is None:
+            return
+        # 首条用户消息 → 自动生成标题
+        if role == "user" and self._conversation and not self._conversation.title:
+            title = content[:60].strip().replace("\n", " ")
+            self.session_store.update_conversation(
+                self._conversation.id, title=title,
+            )
+            self._conversation.title = title
+        self.session_store.save_message(
+            self._conversation.id, role=role, content=content, **extra,
+        )
+
+    def context_tokens(self) -> int:
+        """当前对话上下文 token 数: 优先用最近一次 API 返回的真实 prompt_tokens,
+        没有时退回到本地 tiktoken 估算。"""
+        if self._last_prompt_tokens > 0:
+            return self._last_prompt_tokens
+        try:
+            return count_tokens(self.history, self.model or "gpt-4o")
+        except Exception:  # noqa: BLE001
+            return 0
+
+    def request_cancel(self) -> None:
+        """请求打断当前执行 (协作式: 在子任务之间生效)。"""
+        self.cancel_event.set()
+
+    def _record_usage(self, usage: Any) -> None:
+        if usage is None:
+            return
+        pt = getattr(usage, "prompt_tokens", None)
+        if pt is None and isinstance(usage, dict):
+            pt = usage.get("prompt_tokens")
+        if pt:
+            self._last_prompt_tokens = int(pt)
+        try:
+            from ..usage import record_usage_obj
+            record_usage_obj("main", self.model, usage, self._provider_name)
+        except Exception as e:  # noqa: BLE001
+            logger.debug(f"usage 记录失败: {e}")
+
+    def _create(self, messages: list[dict[str, Any]], *, with_tools: bool = True,
+                on_reasoning=None, on_content=None):
+        """统一的 chat.completions 调用。优先流式 (实时吐思考/正文), 失败回退非流式。
+        返回一个有 .content / .tool_calls / .reasoning_content 的消息对象。"""
+        assert self.client is not None
+        kw: dict[str, Any] = {"model": self.model, "messages": messages, "temperature": 0.3}
+        if with_tools:
+            kw["tools"] = self.tools
+            kw["tool_choice"] = "auto"
+        # 先尝试流式
+        try:
+            return self._stream_create(dict(kw), on_reasoning, on_content)
+        except Exception as e:  # noqa: BLE001
+            logger.debug(f"流式调用失败, 回退非流式: {e}")
+        # 非流式回退
+        resp = None
+        if self.reasoning_effort:
+            try:
+                resp = self.client.chat.completions.create(reasoning_effort=self.reasoning_effort, **kw)
+            except Exception as e:  # noqa: BLE001
+                logger.debug(f"reasoning_effort 不被支持, 回退: {e}")
+        if resp is None:
+            resp = self.client.chat.completions.create(**kw)
+        self._record_usage(getattr(resp, "usage", None))
+        return resp.choices[0].message
+
+    def _stream_create(self, kw: dict[str, Any], on_reasoning=None, on_content=None):
+        """流式调用并实时回调思考/正文; 返回组装好的 message-like 对象。"""
+        from types import SimpleNamespace
+        kw["stream"] = True
+        kw["stream_options"] = {"include_usage": True}
+        if self.reasoning_effort:
+            kw["reasoning_effort"] = self.reasoning_effort
+        try:
+            stream = self.client.chat.completions.create(**kw)
+        except Exception:
+            kw.pop("reasoning_effort", None)
+            stream = self.client.chat.completions.create(**kw)
+
+        content_parts: list[str] = []
+        reasoning_parts: list[str] = []
+        tcs: dict[int, dict[str, str]] = {}
+        usage = None
+        for chunk in stream:
+            if getattr(chunk, "usage", None):
+                usage = chunk.usage
+            if not chunk.choices:
+                continue
+            delta = chunk.choices[0].delta
+            rc = getattr(delta, "reasoning_content", None) or getattr(delta, "reasoning", None)
+            if rc:
+                reasoning_parts.append(str(rc))
+                if on_reasoning:
+                    on_reasoning(str(rc))
+            if getattr(delta, "content", None):
+                content_parts.append(delta.content)
+                if on_content:
+                    on_content(delta.content)
+            for tc in (getattr(delta, "tool_calls", None) or []):
+                idx = tc.index if tc.index is not None else 0
+                slot = tcs.setdefault(idx, {"id": "", "name": "", "args": ""})
+                if tc.id:
+                    slot["id"] = tc.id
+                fn = getattr(tc, "function", None)
+                if fn:
+                    if fn.name:
+                        slot["name"] = fn.name
+                    if fn.arguments:
+                        slot["args"] += fn.arguments
+        self._record_usage(usage)
+
+        tool_calls = None
+        if tcs:
+            tool_calls = []
+            for idx in sorted(tcs.keys()):
+                s = tcs[idx]
+                tool_calls.append(SimpleNamespace(
+                    id=s["id"] or f"call_{idx}", type="function",
+                    function=SimpleNamespace(name=s["name"], arguments=s["args"]),
+                ))
+        content_text = "".join(content_parts)
+        reasoning_text = "".join(reasoning_parts)
+
+        def model_dump(exclude_none=True):
+            d: dict[str, Any] = {"role": "assistant", "content": content_text or None}
+            if tool_calls:
+                d["tool_calls"] = [{"id": t.id, "type": "function",
+                                    "function": {"name": t.function.name, "arguments": t.function.arguments}}
+                                   for t in tool_calls]
+            return {k: v for k, v in d.items() if v is not None} if exclude_none else d
+
+        return SimpleNamespace(content=content_text or None, tool_calls=tool_calls,
+                               reasoning_content=reasoning_text or None, model_dump=model_dump)
+
+    def chat(self, user_message: str, on_chunk=None, *,
+             plan_mode: bool = False, reasoning_effort: str | None = None,
+             on_reasoning=None, on_phase=None, event_sink=None) -> TurnResult:
+        """处理用户一条消息, 返回这轮的结果。
+
+        plan_mode: 只读规划, 不执行会改文件的操作。
+        reasoning_effort: 本轮思考强度 (覆盖默认), 空字符串表示清除。
+        on_reasoning(text): 流式思考过程回调 (实时显示)。
+        on_phase(text): 当前阶段/动作回调 (实时显示在对话顶部)。
+        """
         self._last_user_message = user_message
+        self._plan_mode = plan_mode
+        self._on_reasoning = on_reasoning
+        self._on_phase = on_phase
+        self._event_sink = event_sink
+        if reasoning_effort is not None:
+            self.reasoning_effort = reasoning_effort
+        self.cancel_event.clear()
         result = TurnResult()
         result.backend = self.backend
         if self.backend == "codex":
@@ -382,20 +501,20 @@ class MainAgent:
         # 循环: LLM 可能连续调用多个工具, 直到它用 reply 收口或没工具调用
         max_iterations = 8
         for _ in range(max_iterations):
+            if self.cancel_event.is_set():
+                result.reply_text = result.reply_text or "(已被用户打断)"
+                break
             try:
-                assert self.client is not None
-                resp = self.client.chat.completions.create(
-                    model=self.model,
-                    messages=messages,
-                    tools=self.tools,
-                    tool_choice="auto",
-                    temperature=0.3,
-                )
+                msg = self._create(messages, on_reasoning=getattr(self, "_on_reasoning", None))
             except Exception as e:
+                logger.warning(f"LLM 调用失败: {e}")
                 result.reply_text = f"(调用 LLM 失败: {e})"
-                return result
+                break
 
-            msg = resp.choices[0].message
+            # 捕获思考过程 (DeepSeek/GLM 等通过 reasoning_content 暴露)
+            rc = getattr(msg, "reasoning_content", None) or getattr(msg, "reasoning", None)
+            if rc:
+                result.reasoning += (str(rc) + "\n")
             messages.append(msg.model_dump(exclude_none=True))
 
             # 没有工具调用 -> 用正文收口
@@ -405,6 +524,7 @@ class MainAgent:
                 break
 
             # 处理每个工具调用
+            reply_was_set = bool(result.reply_text)
             for call in msg.tool_calls:
                 fn = call.function.name
                 try:
@@ -422,6 +542,10 @@ class MainAgent:
                         "content": str(tool_output)[:4000],
                     }
                 )
+
+            # reply 工具被调用了 → 主 Agent 已给出最终回复, 不再走下一轮 LLM
+            if result.reply_text and not reply_was_set:
+                break
 
             # 如果这轮有 dispatch, 子 agent 已执行完, 让 LLM 再走一轮做总结(reply)
             if result.dispatched_agent and not result.reply_text:
@@ -442,13 +566,64 @@ class MainAgent:
             action=result.dispatched_task or "(直接回复)",
             result=result.reply_text[:300],
             success=bool(result.reply_text),
+            session=self.session_id,
         )
         self.history.append({"role": "user", "content": user_message})
         self.history.append({"role": "assistant", "content": result.reply_text})
+        # 持久化消息到 SQLite
+        self._persist_message("user", user_message)
+        if result.reply_text:
+            self._persist_message("assistant", result.reply_text,
+                                  reasoning=result.reasoning or None)
+        # 自动提炼长期事实 (让它越来越聪明)
+        self._auto_remember(user_message, result)
         # 上下文压缩: 超过阈值时自动压缩历史
         self._maybe_compress_history()
 
         return result
+
+    def _auto_remember(self, user_message: str, result: TurnResult) -> None:
+        """每轮结束后, 用一次轻量 LLM 调用提炼 0-3 条值得长期记住的事实。
+
+        只在 LLM 后端可用时执行; 失败静默。已显式 remember 的不重复抽取。
+        """
+        if self.backend != "llm" or not self.client or self._plan_mode:
+            return
+        if not result.reply_text or len(user_message) < 6:
+            return
+        try:
+            existing = {(f.subject, f.relation, f.obj) for f in self.memory._load_all_facts()[-40:]}  # noqa: SLF001
+            prompt = (
+                "从下面这轮对话里抽取 0-3 条值得长期记住的稳定事实/偏好/项目决策, "
+                "用 JSON 数组返回, 每项 {subject, relation, obj}。"
+                "只记真正稳定、未来有用的; 没有就返回 []。不要解释。\n\n"
+                f"用户: {user_message[:500]}\n助手: {result.reply_text[:500]}"
+            )
+            resp = self.client.chat.completions.create(
+                model=self.model,
+                messages=[{"role": "user", "content": prompt}],
+                temperature=0,
+                response_format={"type": "json_object"},
+            )
+            content = resp.choices[0].message.content or "[]"
+            data = json.loads(content)
+            facts = data if isinstance(data, list) else data.get("facts", [])
+            for item in (facts or [])[:3]:
+                if not isinstance(item, dict):
+                    continue
+                subj = str(item.get("subject", "")).strip()
+                rel = str(item.get("relation", "")).strip()
+                obj = str(item.get("obj", "")).strip()
+                if not (subj and rel and obj):
+                    continue
+                if (subj, rel, obj) in existing:
+                    continue
+                fact = SemanticFact(subject=subj, relation=rel, obj=obj, confidence=0.8)
+                self.memory.add_fact(fact)
+                result.facts_remembered.append(fact)
+                console.print(f"[dim magenta]自动记住: {subj} {rel} {obj}[/dim magenta]")
+        except Exception as e:  # noqa: BLE001
+            logger.debug(f"自动提炼事实失败: {e}")
 
     def _chat_with_local_main_agent(self, user_message: str, result: TurnResult, on_chunk=None) -> TurnResult:
         """Use local codex as a read-only main-agent reply backend."""
@@ -483,250 +658,101 @@ class MainAgent:
             action=result.dispatched_task,
             result=result.reply_text[:300],
             success=run.success,
+            session=self.session_id,
         )
         self.history.append({"role": "user", "content": user_message})
         self.history.append({"role": "assistant", "content": result.reply_text})
+        self._persist_message("user", user_message)
+        if result.reply_text:
+            self._persist_message("assistant", result.reply_text)
         self._maybe_compress_history()
         return result
 
     def _handle_tool(self, fn: str, args: dict, result: TurnResult, on_chunk=None) -> str:
-        """执行单个工具调用, 返回给 LLM 的结果文本。"""
-        if fn == "reply":
-            result.reply_text = args.get("text", "")
-            console.print(Panel(result.reply_text, title="[bold green]主 Agent 回复[/]", border_style="green"))
-            return "已回复用户"
+        """执行单个工具调用 (通过工具注册表分发)。"""
+        return handle_tool_call(fn, args, self, result, on_chunk)
 
-        if fn == "dispatch":
-            agent = args.get("agent", "")
-            task = args.get("task", "")
-            reason = args.get("reason", "")
-            if agent not in self.profiles:
-                return f"错误: {agent} 不可用或未检测到"
-            console.print(f"[cyan]分工决策:[/cyan] {agent} ← {reason}")
-            console.print(f"[dim]任务: {task}[/dim]")
-            r = self._run_configured_agent(agent, task, on_chunk)
-            result.dispatched_agent = agent
-            result.dispatched_task = task
-            result.agent_result = r
-            console.print(r.to_llm_text())
-            return r.to_llm_text()
+    # ── 注册表工具处理器 ─────────────────────────────────────
+    # 每个 handler 签名: (self, args, result, on_chunk) -> str
+    # 通过 tools.TOOL_REGISTRY 注册, 新增工具只需在此加一个方法 + 一条注册
 
-        if fn == "plan_tasks":
-            return self._handle_plan_tasks(args, result, on_chunk)
+    def _handle_tool_reply(self, args: dict, result: TurnResult, on_chunk=None) -> str:
+        result.reply_text = args.get("text", "")
+        console.print(Panel(result.reply_text, title="[bold green]主 Agent 回复[/]", border_style="green"))
+        return "已回复用户"
 
-        if fn == "remember":
-            fact = SemanticFact(
-                subject=args.get("subject", "user"),
-                relation=args.get("relation", ""),
-                obj=args.get("obj", ""),
-            )
-            self.memory.add_fact(fact)
-            result.facts_remembered.append(fact)
-            console.print(f"[magenta]记忆已存:[/magenta] {fact.subject} {fact.relation} {fact.obj}")
-            return "已记住"
-
-        if fn == "set_project":
-            name = args.get("name", "global")
-            brief = args.get("brief", "")
-            self.memory.core.current_project = name
-            self.memory.core.project_brief = brief
-            self.memory.save_core()
-            result.project_changed = (name, brief)
-            console.print(f"[blue]项目切换:[/blue] {name} — {brief}")
-            return f"当前项目设为 {name}"
-
-        if fn == "run_procedure":
-            return self._handle_run_procedure(args, result, on_chunk)
-
-        return "未知工具"
-
-    def _handle_plan_tasks(self, args: dict, result: TurnResult, on_chunk=None) -> str:
-        """处理 plan_tasks: 拆计划 -> [自动优化] -> (手动确认) -> DAG 执行。"""
-        raw_tasks = args.get("tasks", [])
-        reasoning = args.get("reasoning", "")
-
-        # 保存原始用户请求 (从 result 或上下文获取)
-        user_request = self._last_user_message or reasoning
-
-        # ── 两阶段规划: Draft → Refine ──
-        refined_tasks = raw_tasks
-        refinement_info = ""
-        planning_mode = self.config.orchestrator.planning_mode
-        if planning_mode == "refine" and self.backend == "llm" and self.client and raw_tasks:
-            console.print("[dim cyan]正在优化任务计划...[/dim cyan]")
-            try:
-                # 构造记忆上下文给 refine
-                mem_context = self.memory.render_recall_for_prompt(
-                    user_request,
-                    self.memory.core.current_project,
-                    top_k=5,
-                )
-                refinement = refine_plan(
-                    draft_tasks=raw_tasks,
-                    user_request=user_request,
-                    profiles=self.profiles,
-                    memory_context=mem_context,
-                    client=self.client,
-                    model=self.model,
-                )
-
-                if refinement.was_refined and refinement.refined_tasks:
-                    refined_tasks = refinement.refined_tasks
-                    refinement_info = "\n".join(f"  - {c}" for c in refinement.changes) if refinement.changes else "  - (结构已优化)"
-                    console.print(Panel(
-                        f"[green]计划已优化:[/green]\n{refinement_info}",
-                        title="[bold]计划优化[/]",
-                        border_style="green",
-                    ))
-                elif refinement.error:
-                    logger.warning(f"计划优化失败: {refinement.error}")
-                    # 降级: 用规则检查
-                    issues = validate_plan_rules(raw_tasks, self.profiles)
-                    if issues:
-                        refinement_info = "\n".join(f"  - {i}" for i in issues)
-                        console.print(f"[yellow]规则检查发现 {len(issues)} 个问题:[/yellow]\n{refinement_info}")
-            except Exception as e:
-                logger.warning(f"计划优化异常: {e}")
-
-        # 转成 SubTask
-        tasks: list[SubTask] = []
-        for t in refined_tasks:
-            # 自动补 fallback_agent (如果没设且 agent 有同类备选)
-            fallback = t.get("fallback_agent", "")
-            if not fallback and t.get("agent"):
-                suggested = suggest_fallback_agent(t["agent"], self.profiles)
-                if suggested:
-                    fallback = suggested
-
-            tasks.append(SubTask(
-                id=t["id"],
-                name=t["name"],
-                description=t["description"],
-                agent=t["agent"],
-                depends_on=t.get("depends_on", []),
-                max_retries=t.get("max_retries", 1),
-                fallback_agent=fallback,
-            ))
-
-        # 过滤掉不可用的 agent
-        before = len(tasks)
-        tasks = [t for t in tasks if t.agent in self.profiles]
-        dropped = before - len(tasks)
-        if dropped:
-            console.print(f"[yellow]⚠ 已跳过 {dropped} 个不可用 agent 的子任务[/yellow]")
-        if not tasks:
-            return "错误: 所有子任务指定的 agent 都不可用"
-
-        # 显示计划
-        console.print(f"\n[cyan]分工理由:[/cyan] {reasoning}")
-        self._show_plan(tasks)
-
-        # 手动模式 -> 让用户确认
-        if self.mode == "manual":
-            confirmed = self._confirm_plan(tasks)
-            if not confirmed:
-                return "用户取消了计划执行"
-
-        # DAG 执行
-        dag_result = execute_plan(
-            tasks,
-            lambda a, t, c: self._run_configured_agent(a, f"{t}\n\n上游上下文:\n{c}" if c else t, on_chunk),
-            max_concurrency=self.config.orchestrator.max_concurrency,
-        )
-        result.dag_result = dag_result
-        return dag_result.all_outputs_text()
-
-    def _handle_run_procedure(self, args: dict, result: TurnResult, on_chunk=None) -> str:
-        """执行一个已保存的流程。"""
-        name = args.get("name", "")
+    def _handle_tool_dispatch(self, args: dict, result: TurnResult, on_chunk=None) -> str:
+        agent = args.get("agent", "")
+        task = args.get("task", "")
         reason = args.get("reason", "")
+        if agent not in self.profiles:
+            return f"错误: {agent} 不可用或未检测到"
+        console.print(f"[cyan]分工决策:[/cyan] {agent} ← {reason}")
+        console.print(f"[dim]任务: {task}[/dim]")
+        r = self._run_configured_agent(agent, task, on_chunk)
+        result.dispatched_agent = agent
+        result.dispatched_task = task
+        result.agent_result = r
+        console.print(r.to_llm_text())
+        return r.to_llm_text()
 
-        store = self._get_procedure_store()
-        proc = store.get(name)
-        if not proc:
-            return f"错误: 流程 '{name}' 不存在。可用流程: {', '.join(p.name for p in store.list_all())}"
-
-        console.print(f"\n[cyan]执行流程:[/cyan] {proc.name} ← {reason}")
-        console.print(f"[dim]{proc.description} ({len(proc.steps)} 步)[/dim]")
-
-        subtasks = store.to_subtasks(proc)
-        result.dispatched_task = f"procedure:{proc.name}"
-        result.dispatched_agent = ",".join(s.agent for s in proc.steps)
-
-        dag_result = execute_plan(
-            subtasks,
-            lambda a, t, c: self._run_configured_agent(a, f"{t}\n\n上游上下文:\n{c}" if c else t, on_chunk),
-            max_concurrency=self.config.orchestrator.max_concurrency,
+    def _handle_tool_remember(self, args: dict, result: TurnResult, on_chunk=None) -> str:
+        fact = SemanticFact(
+            subject=args.get("subject", "user"),
+            relation=args.get("relation", ""),
+            obj=args.get("obj", ""),
         )
-        result.dag_result = dag_result
+        self.memory.add_fact(fact)
+        result.facts_remembered.append(fact)
+        console.print(f"[magenta]记忆已存:[/magenta] {fact.subject} {fact.relation} {fact.obj}")
+        return "已记住"
 
-        if dag_result.success:
-            store.increment_usage(name)
-            console.print(f"[green]✓ 流程 '{proc.name}' 完成 ({dag_result.duration:.1f}s)[/green]")
-        else:
-            console.print(f"[red]✗ 流程 '{proc.name}' 失败 ({dag_result.duration:.1f}s)[/red]")
+    def _handle_tool_set_project(self, args: dict, result: TurnResult, on_chunk=None) -> str:
+        name = args.get("name", "global")
+        brief = args.get("brief", "")
+        self.memory.core.current_project = name
+        self.memory.core.project_brief = brief
+        self.memory.save_core()
+        result.project_changed = (name, brief)
+        console.print(f"[blue]项目切换:[/blue] {name} — {brief}")
+        return f"当前项目设为 {name}"
 
-        return dag_result.all_outputs_text()
+    def _handle_tool_plan_tasks(self, args: dict, result: TurnResult, on_chunk=None) -> str:
+        return self._plan_runner.execute_plan_tasks(
+            args, result, on_chunk, event_sink=getattr(self, "_event_sink", None),
+        )
 
-    def _show_plan(self, tasks: list[SubTask]) -> None:
-        """在终端显示任务计划表。"""
-        table = Table(title="任务分配计划", show_header=True, header_style="bold cyan")
-        table.add_column("ID", style="dim")
-        table.add_column("任务", style="white")
-        table.add_column("Agent", style="green")
-        table.add_column("依赖", style="yellow")
-        table.add_column("重试", style="magenta")
-        table.add_column("备选", style="dim")
+    def _handle_tool_run_procedure(self, args: dict, result: TurnResult, on_chunk=None) -> str:
+        return self._plan_runner.execute_procedure(
+            args, result, on_chunk, event_sink=getattr(self, "_event_sink", None),
+        )
 
-        for t in tasks:
-            deps = ",".join(t.depends_on) if t.depends_on else "无"
-            retry_str = str(t.max_retries) if t.max_retries > 1 else "-"
-            fallback = t.fallback_agent or "-"
-            table.add_row(t.id, t.name, t.agent, deps, retry_str, fallback)
-        console.print(table)
+    def _handle_tool_run_command(self, args: dict, result: TurnResult, on_chunk=None) -> str:
+        return self._handle_builtin_tool("run_command", args)
 
-    def _confirm_plan(self, tasks: list[SubTask]) -> bool:
-        """手动模式下让用户确认/调整计划。返回是否继续执行。"""
-        console.print("\n[yellow]手动模式: 请确认任务分配。输入:[/yellow]")
-        console.print("  [green]y[/green] 或回车 -> 确认执行")
-        console.print("  [red]n[/red] -> 取消")
-        console.print("  [dim]edit [任务号] [新agent] -> 修改某个任务的 agent[/dim]")
-        try:
-            inp = Prompt.ask("[bold]确认?[/bold]", default="y").strip().lower()
-        except (EOFError, KeyboardInterrupt):
-            inp = "y"
+    def _handle_tool_read_file(self, args: dict, result: TurnResult, on_chunk=None) -> str:
+        return self._handle_builtin_tool("read_file", args)
 
-        if inp == "n":
-            console.print("[yellow]已取消[/yellow]")
-            return False
+    def _handle_tool_write_file(self, args: dict, result: TurnResult, on_chunk=None) -> str:
+        return self._handle_builtin_tool("write_file", args)
 
-        # 编辑模式
-        if inp.startswith("edit"):
-            return self._edit_plan(tasks, inp)
+    def _handle_tool_list_dir(self, args: dict, result: TurnResult, on_chunk=None) -> str:
+        return self._handle_builtin_tool("list_dir", args)
 
-        return True
+    def _builtin_executor(self) -> BuiltinToolExecutor:
+        return BuiltinToolExecutor(
+            BuiltinToolContext(
+                approval=self.approval,
+                config=self.config,
+                memory=self.memory,
+                plan_mode=self._plan_mode,
+                cancel_event=self.cancel_event,
+                on_phase=getattr(self, "_on_phase", None),
+            )
+        )
 
-    def _edit_plan(self, tasks: list[SubTask], inp: str) -> bool:
-        """编辑计划中的某个任务分配。"""
-        parts = inp.split(maxsplit=2)
-        if len(parts) < 3:
-            console.print("[yellow]格式: edit [任务号] [新agent][/yellow]")
-            return self._confirm_plan(tasks)  # 重新确认
-        try:
-            idx = int(parts[1]) - 1
-            new_agent = parts[2]
-            if not (0 <= idx < len(tasks)):
-                console.print("[yellow]无效的任务号[/yellow]")
-                return self._confirm_plan(tasks)
-            if new_agent not in self.profiles:
-                console.print(f"[yellow]agent {new_agent} 不可用[/yellow]")
-                return self._confirm_plan(tasks)
-            tasks[idx].agent = new_agent
-            console.print(f"[green]已更新: 任务 {idx+1} -> {new_agent}[/green]")
-            return self._confirm_plan(tasks)  # 重新确认
-        except (ValueError, IndexError):
-            console.print("[yellow]无效的编辑格式[/yellow]")
-            return self._confirm_plan(tasks)
+    def _handle_builtin_tool(self, fn: str, args: dict) -> str:
+        return self._builtin_executor().dispatch(fn, args)
 
     def _agent_timeout(self, agent: str) -> int:
         ac = self.config.agents.get(agent)
@@ -753,6 +779,20 @@ class MainAgent:
         return adapter_for(agent, command_template=command, timeout=self._agent_timeout(agent))
 
     def _run_configured_agent(self, agent: str, task: str, on_chunk=None) -> AgentRunResult:
+        if self.cancel_event.is_set():
+            return AgentRunResult(agent=agent, success=False, error="已被用户打断")
+        # Plan 模式: 写操作直接拦截
+        if self._plan_mode and agent in {"codex", "opencode"} and self.approval._is_write_task(task):  # noqa: SLF001
+            return AgentRunResult(agent=agent, success=False,
+                                  error="Plan 模式下禁止写操作 (仅规划)")
+        # 注入 Git 上下文
+        try:
+            from ..agents.git_context import GitContext
+            git = GitContext()
+            if git.is_git:
+                task = task + "\n\n" + git.for_prompt
+        except Exception:  # noqa: BLE001
+            pass
         # 权限审批
         if self.approval.needs_approval(agent, task):
             decision = self.approval.prompt_approval(agent, task)
@@ -764,5 +804,23 @@ class MainAgent:
                     summary="",
                     error=f"用户拒绝执行: {decision.reason}",
                 )
-        adapter = self._configured_adapter_for(agent)
-        return run_adapter(adapter, task, on_chunk=on_chunk)
+        adapter = self._configured_adapter_for(agent, read_only=self._plan_mode)
+        result = run_adapter(adapter, task, on_chunk=on_chunk)
+        # 尽力记录子 agent 的 token 用量
+        try:
+            from ..usage import record_agent_output_usage
+            record_agent_output_usage(agent, result.output)
+        except Exception:  # noqa: BLE001
+            pass
+        # 结构化落盘: 记录每次子 agent 调用的状态/日志
+        try:
+            log_agent_call(
+                self.config.runtime.runs_root if hasattr(self.config.runtime, "runs_root") else "./data/runs",
+                agent=agent, task=task, success=result.success,
+                elapsed=result.elapsed, error=result.error,
+                summary=result.summary, output=result.output,
+                project=self.memory.core.current_project,
+            )
+        except Exception as e:  # noqa: BLE001
+            logger.debug(f"agent 调用日志写入失败: {e}")
+        return result

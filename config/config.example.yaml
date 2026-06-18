@@ -31,7 +31,7 @@ providers: {}
 # 子 agent 调用方式 (留空则自动检测)
 agents:
   codex:
-    command: "codex exec --skip-git-repo-check --json --output-last-message {outfile} {prompt}"
+    command: "codex exec -c service_tier=\"fast\" --skip-git-repo-check --sandbox workspace-write --json --output-last-message {outfile} {prompt}"
     timeout: 300
   claude:
     command: "claude -p --output-format json {prompt}"
@@ -60,9 +60,9 @@ runtime:
   runs_root: "./data/runs"   # 每次 llcode run 的 plan/events/summary
   project_root: "./data/memory/projects"
 
-# 飞书连接。
-# 默认走 llcode ui 里的“扫码创建/授权个人应用”，扫码成功后会自动把 app_id/app_secret
-# 写入 config/local.yaml。只有要接入已有自建应用时，才需要手动填写下面字段。
+# 飞书连接 (自建应用 + 长连接, 无需公网 webhook)。
+# 推荐用 `llcode feishu set` 或前端调用 API 填入 app_id/app_secret,
+# 会自动写入 config/local.yaml。然后生成机器人二维码扫码打开机器人, 再启动长连接。
 feishu:
   app_id: ""
   app_secret: ""
@@ -75,11 +75,13 @@ feishu:
   mode: "chat"
   scopes: []
 
-# 本地 Web 控制台
+# 本地 API 服务
 ui:
   host: "127.0.0.1"
   port: 8765
   open_browser: true
+  auth_token: ""              # 可用环境变量 LLCODE_UI_TOKEN 覆盖; 为空=仅本机信任模式
+  csrf_enabled: true
 
 # 主 agent
 orchestrator:
@@ -90,3 +92,4 @@ orchestrator:
   main_provider: ""          # 指定使用哪个提供商 (空=自动选择第一个有真实key的)
   planning_mode: "refine"    # refine=两阶段优化(默认) | raw=不优化直接执行
   approval_mode: "auto"      # auto=读放行写审批 | on_write=修改就审批 | always=步步审批
+  reasoning_effort: ""       # 空=默认; 支持的模型可填 minimal/low/medium/high

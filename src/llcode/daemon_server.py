@@ -5,7 +5,7 @@
 2. 加载配置、检测 Agent
 3. 初始化记忆 (持久化 MainAgent)
 4. 启动飞书桥
-5. 启动 Web UI (阻塞运行)
+5. 启动本地 API 服务 (阻塞运行)
 """
 from __future__ import annotations
 
@@ -19,7 +19,6 @@ from pathlib import Path
 from llcode.config import PROJECT_ROOT, load_config
 from llcode.daemon import PID_FILE, write_pid
 from llcode.agents import detect_all, save_detection
-from llcode.memory import MemoryStore
 
 logger = logging.getLogger("llcode.daemon_server")
 
@@ -77,32 +76,12 @@ def main() -> int:
     signal.signal(signal.SIGINT, _shutdown)
     signal.signal(signal.SIGTERM, _shutdown)
 
-    # 启动 Feishu 桥
+    # 启动 API 服务 (阻塞运行)。服务内部持有唯一的飞书桥实例,
+    # 当 feishu.enabled=true 且凭证齐全时自动拉起长连接。
     try:
-        feishu = cfg.feishu
-        if feishu.enabled and feishu.app_id and feishu.app_secret:
-            logger.info("飞书桥启动中...")
-            memory = MemoryStore(cfg.memory_root_path)
-            from llcode.feishu import FeishuBridge
-            bridge = FeishuBridge(
-                app_id=feishu.app_id,
-                app_secret=feishu.app_secret,
-                config=cfg,
-                memory=memory,
-                detected=detected,
-            )
-            logger.info(f"飞书桥: {bridge.status_text}")
-
-            # 阻塞等待
-            import time
-            while True:
-                time.sleep(1)
-        else:
-            logger.info("飞书未配置。启动聊天模式...")
-            logger.info("运行 'llcode chat' 进入交互式聊天")
-            import time
-            while True:
-                time.sleep(1)
+        logger.info(f"API: http://{cfg.ui.host}:{cfg.ui.port}")
+        from llcode.ui import run_ui
+        run_ui(cfg, PROJECT_ROOT, config_path=args.config)
     except KeyboardInterrupt:
         logger.info("收到 KeyboardInterrupt, 正在关闭...")
     except Exception as e:
