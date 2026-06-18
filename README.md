@@ -89,6 +89,45 @@
 
 ## 快速开始
 
+### ⭐ 一键安装（推荐）
+
+**Linux / macOS：**
+```bash
+curl -fsSL https://raw.githubusercontent.com/l18803855650-lgtm/llcode/main/install.sh | bash
+```
+
+**Windows PowerShell：**
+```powershell
+irm https://raw.githubusercontent.com/l18803855650-lgtm/llcode/main/install.ps1 | iex
+```
+
+脚本会自动：
+1. 检测 Python ≥ 3.11
+2. 在 `~/.llcode/` 创建独立 venv（不污染系统）
+3. 克隆仓库到 `~/.llcode/repo`
+4. 装所有依赖
+5. 把 `llcode` 命令软链到 `~/.local/bin/`
+6. 跑一次 `llcode doctor` 体检
+7. 进入 `llcode init --wizard` 交互式向导，引导你填 LLM provider 和 API key
+
+装完直接 `llcode chat` 就能用。
+
+**升级**：
+```bash
+llcode upgrade   # 自动 git pull + pip 重装
+```
+
+**卸载**：
+```bash
+# Linux / macOS
+rm -rf ~/.llcode && rm -f ~/.local/bin/llcode
+
+# Windows
+Remove-Item -Recurse $HOME\.llcode; Remove-Item $HOME\.local\bin\llcode.cmd
+```
+
+### 手动安装（开发者）
+
 ```bash
 git clone https://github.com/l18803855650-lgtm/llcode.git
 cd llcode
@@ -98,14 +137,14 @@ python -m venv .venv
 source .venv/bin/activate          # Windows: .venv\Scripts\Activate.ps1
 pip install -e .[all]
 
-# 2. 初始化（生成 config/local.yaml，复制自 config.example.yaml）
-llcode init
+# 2. 初始化（推荐用 --wizard 进入交互向导）
+llcode init --wizard
 
-# 3. 编辑 config/local.yaml，填上你的 LLM api_key
-#    （任意 OpenAI 兼容服务都行）
-
-# 4. 检查本机有哪些子 agent 可用
+# 3. 检查本机有哪些子 agent 可用
 llcode check
+
+# 4. 一键体检
+llcode doctor
 
 # 5. 进 TUI 聊天
 llcode chat

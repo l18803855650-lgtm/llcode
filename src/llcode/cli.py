@@ -22,6 +22,7 @@ from .config import (
 )
 from .daemon import daemon_status, is_running, start_daemon, stop_daemon
 from .feishu import load_feishu_state
+from .install_cmds import cmd_doctor, cmd_upgrade, run_init_wizard
 from .memory import MemoryStore
 from .orchestrator import MainAgent, RunRecorder, SubTask, TaskStatus, execute_plan
 
@@ -67,15 +68,21 @@ def cmd_init(args: argparse.Namespace) -> int:
     target = Path(args.path) if args.path else CONFIG_DIR / "local.yaml"
     if not target.is_absolute():
         target = PROJECT_ROOT / target
-    if target.exists() and not args.force:
+    if target.exists() and not args.force and not getattr(args, "wizard", False):
         console.print(f"[yellow]已存在:[/yellow] {target}")
-        console.print("如需覆盖请加 --force。")
+        console.print("如需覆盖请加 --force, 或加 --wizard 进入交互式向导。")
         return 0
     target.parent.mkdir(parents=True, exist_ok=True)
     text = (CONFIG_DIR / "config.example.yaml").read_text(encoding="utf-8")
-    target.write_text(text, encoding="utf-8")
-    console.print(f"[green]已生成配置:[/green] {target}")
+    if not target.exists() or args.force:
+        target.write_text(text, encoding="utf-8")
+        console.print(f"[green]已生成配置:[/green] {target}")
+
+    if getattr(args, "wizard", False):
+        return run_init_wizard(target)
+
     console.print("请把 llm.api_key 替换成真实值；不要提交 config/local.yaml。")
+    console.print("[dim]提示：跑 [bold]llcode init --wizard[/bold] 进入交互式向导，自动填写并测试 provider。[/dim]")
     return 0
 
 
@@ -763,7 +770,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_init = sub.add_parser("init", help="生成 config/local.yaml")
     p_init.add_argument("--path", default=None, help="输出配置路径")
     p_init.add_argument("--force", action="store_true", help="覆盖已有文件")
+    p_init.add_argument("--wizard", action="store_true", help="进入交互式向导")
     p_init.set_defaults(func=cmd_init)
+
+    # ── doctor ──
+    p_doctor = sub.add_parser("doctor", help="一键体检 (Python/依赖/配置/provider/agent)")
+    p_doctor.set_defaults(func=cmd_doctor)
+
+    # ── upgrade ──
+    p_upgrade = sub.add_parser("upgrade", help="升级 LLCode (仅对 install.sh 安装的环境生效)")
+    p_upgrade.set_defaults(func=cmd_upgrade)
 
     # ── check ──
     p_check = sub.add_parser("check", help="检测本机 agent")
